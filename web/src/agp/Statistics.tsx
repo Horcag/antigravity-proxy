@@ -13,7 +13,8 @@ import { formatSamaraDateTime, localDateValue, samaraDayBoundary } from './time'
 import { formatUsd } from './quotaChartModel';
 import type { QuotaAnalyticsResponse } from './quotaAnalyticsTypes';
 import type { Account, Project, Statistics, StatisticsGranularity } from './types';
-import { Button, Card, DataTable, PageHeader, useResource } from './shared';
+import { Button, Card, DataTable, ErrorMessage, PageHeader, useResource } from './shared';
+import { QUOTA_POLL_MS, useQuotaRefresh } from './useQuotaRefresh';
 import quotaStyles from './QuotaAnalytics.module.scss';
 
 const groupLabels: Record<StatisticsGranularity, string> = {
@@ -47,20 +48,32 @@ function MetricLink({
 }
 function OverviewQuotaStrip() {
   const quotaOverview = useResource<QuotaAnalyticsResponse>(
-    '/quota-analytics?preset=7d&pool=all&window=weekly'
+    '/quota-analytics?preset=7d&pool=all&window=weekly',
+    QUOTA_POLL_MS,
   );
-  if (!quotaOverview.data) return null;
-  const s = quotaOverview.data.summary;
+  const quotaRefresh = useQuotaRefresh(quotaOverview.refresh);
+  const s = quotaOverview.data?.summary;
+  const quotaPercent = (value: number | null) => value === null ? 'Неизвестно' : `${value}%`;
   return (
     <Card
       title="Квота пула и API-эквивалент (7 дней)"
-      extra={<Link to="/quota" className="btn btn-secondary btn-sm">Открыть мониторинг →</Link>}
+      extra={
+        <div className="agp-actions">
+          <Button size="sm" variant="secondary" loading={quotaRefresh.busy} onClick={() => void quotaRefresh.run()}>
+            Обновить квоты
+          </Button>
+          <Link to="/quota" className="btn btn-secondary btn-sm">Открыть мониторинг →</Link>
+        </div>
+      }
     >
-      <div className={quotaStyles.summaryStrip}>
+      <ErrorMessage error={quotaRefresh.error} />
+      <ErrorMessage error={quotaOverview.error} />
+      <p role="status">{quotaRefresh.status || (!s && !quotaOverview.error ? 'Загрузка квоты…' : '')}</p>
+      {s && <div className={quotaStyles.summaryStrip}>
         <div>
           <small className="agp-muted">Остаток пула (Неделя / 5ч)</small>
           <div>
-            <strong>{s.pool_weekly_pct ?? '—'}% / {s.pool_5h_pct ?? '—'}%</strong>
+            <strong>{quotaPercent(s.pool_weekly_pct)} / {quotaPercent(s.pool_5h_pct)}</strong>
           </div>
         </div>
         <div>
@@ -86,7 +99,10 @@ function OverviewQuotaStrip() {
             <strong>{formatUsd(s.usd_per_1pct, 3)}</strong>
           </div>
         </div>
-      </div>
+      </div>}
+      {s && s.stale_accounts > 0 && (
+        <small>Без актуальной недельной квоты: {s.stale_accounts} из {s.eligible_accounts} аккаунтов.</small>
+      )}
     </Card>
   );
 }
@@ -147,6 +163,7 @@ export function StatisticsPage({ overview = false }: { overview?: boolean }) {
   return (
     <>
       <PageHeader title={overview ? 'Обзор' : 'Статистика'} resource={resource} />
+      {overview && <OverviewQuotaStrip />}
       <div className="agp-filters">
         <Input
           label="С даты (Самара)"
@@ -245,7 +262,6 @@ export function StatisticsPage({ overview = false }: { overview?: boolean }) {
           </Card>
         ))}
       </div>
-      {overview && <OverviewQuotaStrip />}
       <Card title={`Запросы ${groupLabels[granularity].toLowerCase()} · Самара`}>
         {s ? (
           <TrafficChart

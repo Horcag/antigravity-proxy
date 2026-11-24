@@ -8,6 +8,7 @@ import { formatConsoleValue, formatSamaraDateTime } from './time';
 import { summarizeAccountQuota } from './quotaSummary';
 import { AccessCheckProgress, AccessCheckStatus } from './AccountAccessCheck';
 import { useAccessChecks } from './useAccessChecks';
+import { QUOTA_POLL_MS, useQuotaRefresh } from './useQuotaRefresh';
 import {
   Button,
   Card,
@@ -19,11 +20,12 @@ import {
   useResource,
 } from './shared';
 export function Accounts() {
-  const resource = useResource<Account[]>('/accounts');
+  const resource = useResource<Account[]>('/accounts', QUOTA_POLL_MS);
   const stats = useResource<{
     accounts?: Array<{ account_id: string; success_attempts: number; failed_attempts: number }>;
   }>('/statistics');
   const mutation = useMutation(resource.refresh);
+  const quotaRefresh = useQuotaRefresh(resource.refresh);
   const checks = useAccessChecks(resource.refresh);
   const [selected, setSelected] = useState<Account>();
   const [add, setAdd] = useState(false);
@@ -103,15 +105,17 @@ export function Accounts() {
           Проверить доступ всех
         </Button>
         <Button
-          loading={mutation.busy}
+          loading={quotaRefresh.busy}
           variant="secondary"
-          onClick={() => void mutation.run(() => consoleApi('/accounts/refresh-quota', 'POST'))}
+          onClick={() => void quotaRefresh.run()}
         >
           Обновить квоты
         </Button>
         <Button onClick={() => setAdd(true)}>Добавить аккаунт</Button>
       </PageHeader>
       <ErrorMessage error={mutation.error} />
+      <ErrorMessage error={quotaRefresh.error} />
+      <p role="status">{quotaRefresh.status}</p>
       <p role="status">{mutation.success || oauthStatus}</p>
       <AccessCheckProgress checks={checks} />
       <Input

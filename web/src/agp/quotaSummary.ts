@@ -47,6 +47,13 @@ function toPercentage(fraction: number): number {
   return Math.max(0, Math.min(100, Math.floor(fraction * 100)));
 }
 
+function classifyQuotaGroup(text: string): QuotaGroupSummaryRow['id'] | null {
+  if (/3p|claude|gpt/.test(text)) return 'third_party';
+  if (text.includes('argon')) return 'argon';
+  if (text.includes('gemini')) return 'gemini';
+  return null;
+}
+
 function findLowestModelWindow(
   models: NonNullable<Account['quota']>['models'],
   predicate: (modelId: string) => boolean,
@@ -155,7 +162,7 @@ export function summarizeAccountQuota(quota: Account['quota']): AccountQuotaSumm
   let thirdPartyWeekly: QuotaWindowInfo | null = null;
 
   for (const group of quota.quota_groups ?? []) {
-    const groupText = `${group.display_name} ${group.description ?? ''}`.toLowerCase();
+    const groupName = group.display_name.toLowerCase();
     for (const bucket of group.buckets ?? []) {
       const bucketId = (bucket.bucket_id || '').toLowerCase();
       const win = (bucket.window || '').toLowerCase();
@@ -164,13 +171,14 @@ export function summarizeAccountQuota(quota: Account['quota']): AccountQuotaSumm
         resetTime: bucket.reset_time || '',
       };
 
-      if (bucketId.includes('argon') || groupText.includes('argon')) {
+      const pool = classifyQuotaGroup(bucketId) ?? classifyQuotaGroup(groupName);
+      if (pool === 'argon') {
         if (win === '5h') argon5h = info;
         else argonWeekly = info;
-      } else if (bucketId.includes('3p') || groupText.includes('claude') || groupText.includes('gpt')) {
+      } else if (pool === 'third_party') {
         if (win === '5h') thirdParty5h = info;
         else if (win === 'weekly') thirdPartyWeekly = info;
-      } else if (bucketId.includes('gemini') || groupText.includes('gemini')) {
+      } else if (pool === 'gemini') {
         if (win === '5h') gemini5h = info;
         else if (win === 'weekly') geminiWeekly = info;
       }

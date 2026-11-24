@@ -2,7 +2,6 @@ import { useMemo, useState } from 'react';
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import { Input } from '@/components/ui/Input';
 import { ToggleSwitch } from '@/components/ui/ToggleSwitch';
-import { consoleApi } from './api';
 import { QuotaComparisonPanel } from './QuotaComparisonPanel';
 import { QuotaPricingEditor } from './QuotaPricingEditor';
 import { QuotaTimelineChart } from './QuotaTimelineChart';
@@ -21,7 +20,8 @@ import {
 } from './quotaChartModel';
 import { formatSamaraDateTime, localDateValue, samaraDayBoundary } from './time';
 import type { Account, Project } from './types';
-import { Button, Card, DataTable, ErrorMessage, PageHeader, useMutation, useResource } from './shared';
+import { Button, Card, DataTable, ErrorMessage, PageHeader, useResource } from './shared';
+import { QUOTA_POLL_MS, useQuotaRefresh } from './useQuotaRefresh';
 import styles from './QuotaAnalytics.module.scss';
 
 type BreakdownTab = 'integrations' | 'sessions' | 'models' | 'accounts' | 'resets';
@@ -78,10 +78,15 @@ export function QuotaAnalytics() {
   const win = (params.get('window') ?? 'weekly') as QuotaWindowKind;
   const queryString = useMemo(() => buildAnalyticsQuery(params), [params]);
 
-  const resource = useResource<QuotaAnalyticsResponse>(`/quota-analytics?${queryString}`);
+  const resource = useResource<QuotaAnalyticsResponse>(
+    `/quota-analytics?${queryString}`,
+    params.has('toExclusive') ? undefined : QUOTA_POLL_MS,
+  );
   const accounts = useResource<Account[]>('/accounts');
   const projects = useResource<Project[]>('/projects');
-  const refreshQuotaMutation = useMutation(resource.refresh);
+  const quotaRefresh = useQuotaRefresh(async () => {
+    await Promise.all([resource.refresh(), accounts.refresh()]);
+  });
 
   function setParam(key: string, value: string) {
     const next = new URLSearchParams(params);
@@ -145,13 +150,14 @@ export function QuotaAnalytics() {
         />
         <Button
           variant="secondary"
-          loading={refreshQuotaMutation.busy}
-          onClick={() => void refreshQuotaMutation.run(() => consoleApi('/accounts/refresh-quota', 'POST'))}
+          loading={quotaRefresh.busy}
+          onClick={() => void quotaRefresh.run()}
         >
           Обновить квоты
         </Button>
       </PageHeader>
-      <ErrorMessage error={refreshQuotaMutation.error} />
+      <ErrorMessage error={quotaRefresh.error} />
+      <p role="status">{quotaRefresh.status}</p>
 
       <Card>
         <div className={styles.controlsBar}>
@@ -356,8 +362,8 @@ export function QuotaAnalytics() {
             onDirectionChange={setDirection}
             showAccountsOverlay={proMode && showAccountsOverlay}
             showUsdBars={!proMode || showUsdBars}
-            refreshBusy={refreshQuotaMutation.busy}
-            onRefreshQuota={() => void refreshQuotaMutation.run(() => consoleApi('/accounts/refresh-quota', 'POST'))}
+            refreshBusy={quotaRefresh.busy}
+            onRefreshQuota={() => void quotaRefresh.run()}
             onSelectSpan={(fromIso, toIso) =>
               navigate(requestsDrillHref({ from: fromIso, toExclusive: toIso }))
             }

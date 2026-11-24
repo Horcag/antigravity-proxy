@@ -17,6 +17,7 @@ export interface AccountLeaseQuotaCatalogRefreshResult {
   skipped: number;
   failed: number;
   account_ids: string[];
+  retry_after_seconds?: number;
 }
 
 interface AccountLeaseQuotaRefreshPolicyOptions {
@@ -141,6 +142,7 @@ export class AccountLeaseQuotaRefreshPolicy {
         skipped: this.options.getTokenCache().size,
         failed: 0,
         account_ids: [],
+        retry_after_seconds: Math.ceil((this.forceRefreshCooldownUntil - nowMs) / 1000),
       };
     }
 

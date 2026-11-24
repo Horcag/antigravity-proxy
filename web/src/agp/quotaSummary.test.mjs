@@ -80,6 +80,7 @@ test('summarizeAccountQuota omits Argon row on standard accounts without Argon a
     quota_groups: [
       {
         display_name: 'Gemini Models',
+        description: 'Models within this group: Gemini 4 Neon, Gemini 4 Argon, Gemini 3.8 Flash',
         buckets: [
           { bucket_id: 'gemini-weekly', window: 'weekly', remaining_fraction: 0.65, reset_time: '2026-11-21T07:53:27Z' },
           { bucket_id: 'gemini-5h', window: '5h', remaining_fraction: 1, reset_time: '2026-11-18T09:16:07Z' },
