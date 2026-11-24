@@ -110,18 +110,17 @@ describe('native control-plane separation', () => {
     const summaryRoute = '/v1internal:retrieveUserQuotaSummary';
     const modelsRoute = '/v1internal:fetchAvailableModels';
     const modelId = 'gemini-4-neon-high';
-    const group = 'Gemini Models';
     const { port, calls, leases } = await setup(200, false, {
       snapshot: { accounts: [{
         accountId: 'pooled-account',
         models: { [modelId]: { remainingFraction: 0.62, resetTime: '2026-11-24T11:00:00Z' } },
-        quotaGroups: [{ display_name: group, buckets: [
+        quotaGroups: [{ display_name: '', buckets: [
           { bucket_id: 'gemini-5h', window: '5h', remaining_fraction: 0.78, reset_time: '2026-11-24T11:00:00Z' },
           { bucket_id: 'gemini-weekly', window: 'weekly', remaining_fraction: 0.62, reset_time: '2026-12-01T04:48:31Z' },
         ] }],
       }] },
       responses: {
-        [summaryRoute]: { groups: [{ displayName: group, buckets: [
+        [summaryRoute]: { groups: [{ buckets: [
           { bucketId: 'gemini-5h', window: '5h', resetTime: '2026-11-24T09:48:31Z' },
           { bucketId: 'gemini-weekly', window: 'weekly', remainingFraction: 0.73 },
         ] }] },

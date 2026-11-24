@@ -203,6 +203,16 @@ export function buildPoolQuotaProjectionSnapshot(params: {
       };
     }
 
+    for (const [alias, target] of Object.entries(tokenData.model_forwarding_rules)) {
+      const aliasId = normalizeModelId(alias)?.toLowerCase();
+      const targetId = normalizeModelId(target)?.toLowerCase();
+      if (!aliasId || !targetId || models[aliasId] || !models[targetId]) continue;
+      const block = modelLockouts.get(`${accountId}:${aliasId}`) ?? availabilityByAccountModel.get(`${accountId}:${aliasId}`);
+      models[aliasId] = block
+        ? { remainingFraction: 0, resetTime: new Date(block.unavailableUntil).toISOString() }
+        : models[targetId];
+    }
+
     accounts.push({
       accountId,
       models,

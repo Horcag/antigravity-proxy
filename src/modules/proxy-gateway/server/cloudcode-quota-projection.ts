@@ -131,17 +131,15 @@ function asRecord(value: unknown): Record<string, unknown> | undefined {
     ? value as Record<string, unknown> : undefined;
 }
 
-function projectModelQuota(
+function getModelQuota(
   modelId: string,
-  quota: Record<string, unknown>,
   snapshot: PoolQuotaProjectionSnapshot,
-): boolean {
+): PoolModelQuotaEntry | null {
   const samples = snapshot.accounts.flatMap(({ models }) => {
     const entry = lookupModelEntry(models, modelId);
     return entry ? [entry] : [];
   });
-  const sample = aggregateSamples(samples);
-  return sample ? applyQuota(quota, sample) : false;
+  return aggregateSamples(samples);
 }
 
 function projectFetchAvailableModels(
@@ -152,9 +150,17 @@ function projectFetchAvailableModels(
   if (!models) return false;
 
   let modified = false;
-  for (const [modelId, model] of Object.entries(models)) {
-    const quota = asRecord(asRecord(model)?.quotaInfo);
-    if (quota && projectModelQuota(modelId, quota, snapshot)) modified = true;
+  for (const [modelId, rawModel] of Object.entries(models)) {
+    const model = asRecord(rawModel);
+    const sample = getModelQuota(modelId, snapshot);
+    if (!model || !sample) continue;
+    const quota = asRecord(model.quotaInfo);
+    if (quota) {
+      if (applyQuota(quota, sample)) modified = true;
+    } else if (model.quotaInfo === undefined) {
+      model.quotaInfo = sample;
+      modified = true;
+    }
   }
   return modified;
 }
@@ -167,6 +173,14 @@ function summaryWindow(window: unknown, bucketId: unknown): string {
   return (stringValue(window) || stringValue(bucketId)).trim().toLowerCase();
 }
 
+function summaryPool(displayName: string, bucketIds: string[]) {
+  for (const id of bucketIds) {
+    const pool = classifyQuotaBucketPool('', id);
+    if (pool) return pool;
+  }
+  return classifyQuotaBucketPool(displayName, '');
+}
+
 function projectRetrieveUserQuotaSummary(
   payload: Record<string, unknown>,
   snapshot: PoolQuotaProjectionSnapshot,
@@ -177,31 +191,36 @@ function projectRetrieveUserQuotaSummary(
   for (const rawGroup of payload.groups) {
     const group = asRecord(rawGroup);
     if (!Array.isArray(group?.buckets)) continue;
-    const pool = classifyQuotaBucketPool(stringValue(group.displayName), '');
-    if (!pool) continue;
     const buckets = group.buckets.map(asRecord).filter((bucket) => bucket !== undefined);
+    const pool = summaryPool(stringValue(group.displayName), buckets.map((bucket) => stringValue(bucket.bucketId)));
+    if (!pool) continue;
     const windows = buckets.map((bucket) => summaryWindow(bucket.window, bucket.bucketId));
     if (windows.length === 0 || windows.some((window) => !window)) continue;
 
-    const usableAccounts = snapshot.accounts.flatMap((account) => {
-      const canServePool = Object.entries(account.models).some(([modelId, quota]) =>
-        classifyModelQuotaPool(modelId) === pool && quota.remainingFraction > 0);
-      if (!canServePool) return [];
+    const candidates = snapshot.accounts.flatMap((account) => {
+      const models = Object.entries(account.models).filter(([modelId]) => classifyModelQuotaPool(modelId) === pool);
+      if (models.length === 0) return [];
+      const hasModelCapacity = models.some(([, quota]) => quota.remainingFraction > 0);
       return account.quotaGroups.flatMap((candidate) => {
-        if (classifyQuotaBucketPool(candidate.display_name, '') !== pool) return [];
+        if (summaryPool(candidate.display_name, candidate.buckets.map((bucket) => bucket.bucket_id)) !== pool) return [];
         const candidateBuckets = new Map(candidate.buckets.map((bucket) =>
           [summaryWindow(bucket.window, bucket.bucket_id), bucket] as const));
-        // Both windows must have capacity on the same eligible account.
         const complete = windows.map((window) => candidateBuckets.get(window));
-        return complete.every((bucket) => bucket && bucket.remaining_fraction > 0) ? [complete] : [];
+        if (!complete.every((bucket) => bucket !== undefined)) return [];
+        const hasQuota = complete.every((bucket) => clampFraction(bucket.remaining_fraction) > 0);
+        return [{ buckets: complete, hasQuota, hasModelCapacity }];
       });
     });
+    // Quota on different accounts cannot satisfy the two windows together.
+    const usable = candidates.filter(({ hasQuota, hasModelCapacity }) => hasQuota && hasModelCapacity);
+    const exhausted = candidates.find(({ hasQuota }) => !hasQuota);
+    const selected = usable.length > 0 ? usable : exhausted ? [exhausted] : [];
 
     for (const [index, bucket] of buckets.entries()) {
-      const sample = aggregateSamples(usableAccounts.flatMap((account) => {
-        const quota = account[index];
-        return quota ? [{ remainingFraction: quota.remaining_fraction, resetTime: quota.reset_time }] : [];
-      }));
+      const sample = aggregateSamples(selected.map((candidate) => ({
+        remainingFraction: candidate.buckets[index].remaining_fraction,
+        resetTime: candidate.buckets[index].reset_time,
+      })));
       if (sample && applyQuota(bucket, sample)) modified = true;
     }
   }
@@ -218,7 +237,8 @@ function projectRetrieveUserQuota(
   for (const item of payload.buckets) {
     const bucket = asRecord(item);
     const modelId = stringValue(bucket?.modelId);
-    if (bucket && modelId && projectModelQuota(modelId, bucket, snapshot)) modified = true;
+    const sample = modelId ? getModelQuota(modelId, snapshot) : null;
+    if (bucket && sample && applyQuota(bucket, sample)) modified = true;
   }
   return modified;
 }

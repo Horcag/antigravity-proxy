@@ -98,20 +98,21 @@ export async function forwardNativeControlPlane(
         delete responseHeaders.host;
         const statusCode = incoming.statusCode ?? 502;
         const downstream = res as http.ServerResponse;
+        incoming.once('error', () => fail(502));
+        incoming.once('aborted', () => fail(502));
         const relay = async () => {
           const projected = await tryBufferAndProjectQuotaResponse({
             urlPath, statusCode, headers: responseHeaders, firstChunk: null,
             bodyStream: incoming, req, res, isClientAborted: () => settled, getSnapshot: getQuotaSnapshot,
           });
           if (settled || (projected.handled && projected.aborted)) return;
+          if (incoming.destroyed && !incoming.complete) { fail(502); return; }
           if (projected.handled) {
             downstream.writeHead(statusCode, projected.headers);
             res.end(projected.body);
             return;
           }
           downstream.writeHead(statusCode, responseHeaders);
-          incoming.once('error', () => fail(502));
-          incoming.once('aborted', () => fail(502));
           if (projected.initialChunk) downstream.write(projected.initialChunk);
           incoming.pipe(res);
         };

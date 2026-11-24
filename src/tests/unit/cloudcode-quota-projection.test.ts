@@ -137,17 +137,20 @@ describe('cloudcode-quota-projection', () => {
       })),
     };
     const upstream = { groups: [{ displayName: 'Gemini Models', buckets: [
-      { bucketId: 'gemini-5h', window: '5h', remainingFraction: 0 },
+      { bucketId: 'gemini-5h', window: '5h', remainingFraction: 0.9 },
       { bucketId: 'gemini-weekly', window: 'weekly', remainingFraction: 0.73 },
     ] }] };
-    expect(projectPoolQuotaPayload('retrieveUserQuotaSummary', structuredClone(upstream), {
+    expect(projectPoolQuotaPayload('retrieveUserQuotaSummary', upstream, {
       accounts: [exhausted5h, exhaustedWeek],
-    })).toEqual({ modified: false, payload: upstream });
+    })).toMatchObject({ modified: true, payload: { groups: [{ buckets: [
+      { bucketId: 'gemini-5h', remainingFraction: 0 },
+      { bucketId: 'gemini-weekly', remainingFraction: 0.5 },
+    ] }] } });
   });
 
   it('projects real quota when the pool has a single usable account', () => {
     const result = projectPoolQuotaPayload('fetchAvailableModels', {
-      models: { 'gemini-4-neon': { quotaInfo: {} } },
+      models: { 'gemini-4-neon': { displayName: 'Neon' } },
     }, { accounts: [multiAccountSnapshot.accounts[1]] });
     expect(result).toMatchObject({ modified: true, payload: {
       models: { 'gemini-4-neon': { quotaInfo: { remainingFraction: 1 } } },
@@ -161,7 +164,7 @@ describe('cloudcode-quota-projection', () => {
       email: `${id}@example.invalid`, account_id: id, access_token: 'fixture', refresh_token: 'fixture',
       token_type: 'Bearer', expires_in: 3600, expiry_timestamp: now + 3600000,
       last_successful_quota_refresh_at: lastRefresh, model_quotas: { [model]: 80 },
-      model_limits: {}, model_reset_times: {}, model_forwarding_rules: {},
+      model_limits: {}, model_reset_times: {}, model_forwarding_rules: { 'neon-alias': model },
     });
     const snapshot = buildPoolQuotaProjectionSnapshot({
       tokens: new Map([
@@ -176,10 +179,12 @@ describe('cloudcode-quota-projection', () => {
       ],
     }, now);
     expect(snapshot.accounts).toEqual([
-      { accountId: 'available', models: { [model]: { remainingFraction: 0.8 } }, quotaGroups: [] },
+      { accountId: 'available', models: {
+        [model]: { remainingFraction: 0.8 }, 'neon-alias': { remainingFraction: 0.8 },
+      }, quotaGroups: [] },
       { accountId: 'model-lockout', models: { [model]: {
         remainingFraction: 0, resetTime: '2026-11-24T11:01:00.000Z',
-      } }, quotaGroups: [] },
+      }, 'neon-alias': { remainingFraction: 0, resetTime: '2026-11-24T11:01:00.000Z' } }, quotaGroups: [] },
     ]);
   });
 
