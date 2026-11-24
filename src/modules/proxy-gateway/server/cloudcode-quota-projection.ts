@@ -1,7 +1,7 @@
 import type http from 'node:http';
 import type { Readable } from 'node:stream';
 import type { CloudQuotaGroup } from '@/modules/cloud-account/types';
-import { classifyQuotaBucketPool } from './account-lease-quota-policy';
+import { classifyModelQuotaPool, classifyQuotaBucketPool } from './account-lease-quota-policy';
 import { decompressBody } from './cloudcode-request-adapter';
 import { normalizeModelId } from './account-lease-token-types';
 
@@ -113,203 +113,113 @@ function lookupModelEntry(
   return undefined;
 }
 
-function projectFetchAvailableModels(
-  payload: Record<string, unknown>,
-  snapshot: PoolQuotaProjectionSnapshot,
-  currentAccountId?: string,
-): boolean {
-  const modelsObj = payload.models;
-  if (!modelsObj || typeof modelsObj !== 'object' || Array.isArray(modelsObj)) {
-    return false;
-  }
-
+function applyQuota(target: Record<string, unknown>, sample: PoolModelQuotaEntry): boolean {
   let modified = false;
-  for (const [modelId, rawModelInfo] of Object.entries(modelsObj as Record<string, unknown>)) {
-    if (!rawModelInfo || typeof rawModelInfo !== 'object' || Array.isArray(rawModelInfo)) {
-      continue;
-    }
-    const modelInfo = rawModelInfo as Record<string, unknown>;
-    const rawQuotaInfo = modelInfo.quotaInfo;
-    if (!rawQuotaInfo || typeof rawQuotaInfo !== 'object' || Array.isArray(rawQuotaInfo)) {
-      continue;
-    }
-    const quotaInfo = rawQuotaInfo as Record<string, unknown>;
-    const liveFraction = clampFraction(quotaInfo.remainingFraction ?? 0);
-    const liveResetTime = typeof quotaInfo.resetTime === 'string' ? quotaInfo.resetTime : undefined;
-
-    const samples: Array<{ remainingFraction: number; resetTime?: string }> = [];
-    let includedCurrent = false;
-
-    for (const acc of snapshot.accounts) {
-      if (currentAccountId && acc.accountId === currentAccountId) {
-        samples.push({ remainingFraction: liveFraction, resetTime: liveResetTime });
-        includedCurrent = true;
-        continue;
-      }
-      const entry = lookupModelEntry(acc.models, modelId);
-      if (entry) {
-        samples.push(entry);
-      }
-    }
-
-    if (!includedCurrent) {
-      samples.push({ remainingFraction: liveFraction, resetTime: liveResetTime });
-    }
-
-    // Only project when we have multi-account information to aggregate.
-    if (samples.length <= 1) continue;
-
-    const aggregated = aggregateSamples(samples);
-    if (!aggregated) continue;
-
-    if (aggregated.remainingFraction !== liveFraction) {
-      quotaInfo.remainingFraction = aggregated.remainingFraction;
-      modified = true;
-    }
-    if (aggregated.resetTime && aggregated.resetTime !== liveResetTime) {
-      quotaInfo.resetTime = aggregated.resetTime;
-      modified = true;
-    }
+  if (sample.remainingFraction !== clampFraction(target.remainingFraction ?? 0)) {
+    target.remainingFraction = sample.remainingFraction;
+    modified = true;
   }
-
+  if (sample.resetTime && sample.resetTime !== target.resetTime) {
+    target.resetTime = sample.resetTime;
+    modified = true;
+  }
   return modified;
 }
 
-function makeSummaryBucketKey(groupText: string, bucketText: string, windowValue: string, bucketId: string): string {
-  const pool = classifyQuotaBucketPool(groupText, bucketText);
-  const groupKey = pool ?? groupText.trim().toLowerCase();
-  const windowKey = (windowValue || bucketId).trim().toLowerCase();
-  return `${groupKey}::${windowKey}`;
+function asRecord(value: unknown): Record<string, unknown> | undefined {
+  return value && typeof value === 'object' && !Array.isArray(value)
+    ? value as Record<string, unknown> : undefined;
+}
+
+function projectModelQuota(
+  modelId: string,
+  quota: Record<string, unknown>,
+  snapshot: PoolQuotaProjectionSnapshot,
+): boolean {
+  const samples = snapshot.accounts.flatMap(({ models }) => {
+    const entry = lookupModelEntry(models, modelId);
+    return entry ? [entry] : [];
+  });
+  const sample = aggregateSamples(samples);
+  return sample ? applyQuota(quota, sample) : false;
+}
+
+function projectFetchAvailableModels(
+  payload: Record<string, unknown>,
+  snapshot: PoolQuotaProjectionSnapshot,
+): boolean {
+  const models = asRecord(payload.models);
+  if (!models) return false;
+
+  let modified = false;
+  for (const [modelId, model] of Object.entries(models)) {
+    const quota = asRecord(asRecord(model)?.quotaInfo);
+    if (quota && projectModelQuota(modelId, quota, snapshot)) modified = true;
+  }
+  return modified;
+}
+
+function stringValue(value: unknown): string {
+  return typeof value === 'string' ? value : '';
+}
+
+function summaryWindow(window: unknown, bucketId: unknown): string {
+  return (stringValue(window) || stringValue(bucketId)).trim().toLowerCase();
 }
 
 function projectRetrieveUserQuotaSummary(
   payload: Record<string, unknown>,
   snapshot: PoolQuotaProjectionSnapshot,
-  currentAccountId?: string,
 ): boolean {
-  const groups = payload.groups;
-  if (!Array.isArray(groups) || groups.length === 0) {
-    return false;
-  }
-
-  // Pre-index other accounts' quota group buckets by (pool/groupKey :: windowKey).
-  const cachedByKey = new Map<string, Array<{ remainingFraction: number; resetTime?: string }>>();
-  for (const acc of snapshot.accounts) {
-    if (currentAccountId && acc.accountId === currentAccountId) continue;
-    for (const group of acc.quotaGroups ?? []) {
-      const groupText = [group.display_name, group.description].filter(Boolean).join(' ');
-      for (const bucket of group.buckets ?? []) {
-        const bucketText = [bucket.bucket_id, bucket.window, bucket.display_name, bucket.description]
-          .filter(Boolean)
-          .join(' ');
-        const key = makeSummaryBucketKey(groupText, bucketText, bucket.window || '', bucket.bucket_id || '');
-        const list = cachedByKey.get(key) ?? [];
-        list.push({
-          remainingFraction: clampFraction(bucket.remaining_fraction),
-          resetTime: bucket.reset_time || undefined,
-        });
-        cachedByKey.set(key, list);
-      }
-    }
-  }
-
-  if (cachedByKey.size === 0) return false;
+  if (!Array.isArray(payload.groups)) return false;
 
   let modified = false;
-  for (const rawGroup of groups) {
-    if (!rawGroup || typeof rawGroup !== 'object' || Array.isArray(rawGroup)) continue;
-    const group = rawGroup as Record<string, unknown>;
-    const groupText = [group.displayName, group.description].filter((v) => typeof v === 'string').join(' ');
-    const buckets = group.buckets;
-    if (!Array.isArray(buckets)) continue;
+  for (const rawGroup of payload.groups) {
+    const group = asRecord(rawGroup);
+    if (!Array.isArray(group?.buckets)) continue;
+    const pool = classifyQuotaBucketPool(stringValue(group.displayName), '');
+    if (!pool) continue;
+    const buckets = group.buckets.map(asRecord).filter((bucket) => bucket !== undefined);
+    const windows = buckets.map((bucket) => summaryWindow(bucket.window, bucket.bucketId));
+    if (windows.length === 0 || windows.some((window) => !window)) continue;
 
-    for (const rawBucket of buckets) {
-      if (!rawBucket || typeof rawBucket !== 'object' || Array.isArray(rawBucket)) continue;
-      const bucket = rawBucket as Record<string, unknown>;
-      const bucketText = [bucket.bucketId, bucket.window, bucket.displayName, bucket.description]
-        .filter((v) => typeof v === 'string')
-        .join(' ');
-      const key = makeSummaryBucketKey(
-        groupText,
-        bucketText,
-        typeof bucket.window === 'string' ? bucket.window : '',
-        typeof bucket.bucketId === 'string' ? bucket.bucketId : '',
-      );
-      const otherSamples = cachedByKey.get(key);
-      if (!otherSamples || otherSamples.length === 0) continue;
+    const usableAccounts = snapshot.accounts.flatMap((account) => {
+      const canServePool = Object.entries(account.models).some(([modelId, quota]) =>
+        classifyModelQuotaPool(modelId) === pool && quota.remainingFraction > 0);
+      if (!canServePool) return [];
+      return account.quotaGroups.flatMap((candidate) => {
+        if (classifyQuotaBucketPool(candidate.display_name, '') !== pool) return [];
+        const candidateBuckets = new Map(candidate.buckets.map((bucket) =>
+          [summaryWindow(bucket.window, bucket.bucket_id), bucket] as const));
+        // Both windows must have capacity on the same eligible account.
+        const complete = windows.map((window) => candidateBuckets.get(window));
+        return complete.every((bucket) => bucket && bucket.remaining_fraction > 0) ? [complete] : [];
+      });
+    });
 
-      const liveFraction = clampFraction(bucket.remainingFraction ?? 0);
-      const liveResetTime = typeof bucket.resetTime === 'string' ? bucket.resetTime : undefined;
-      const aggregated = aggregateSamples([
-        { remainingFraction: liveFraction, resetTime: liveResetTime },
-        ...otherSamples,
-      ]);
-      if (!aggregated) continue;
-
-      if (aggregated.remainingFraction !== liveFraction) {
-        bucket.remainingFraction = aggregated.remainingFraction;
-        modified = true;
-      }
-      if (aggregated.resetTime && aggregated.resetTime !== liveResetTime) {
-        bucket.resetTime = aggregated.resetTime;
-        modified = true;
-      }
+    for (const [index, bucket] of buckets.entries()) {
+      const sample = aggregateSamples(usableAccounts.flatMap((account) => {
+        const quota = account[index];
+        return quota ? [{ remainingFraction: quota.remaining_fraction, resetTime: quota.reset_time }] : [];
+      }));
+      if (sample && applyQuota(bucket, sample)) modified = true;
     }
   }
-
   return modified;
 }
 
 function projectRetrieveUserQuota(
   payload: Record<string, unknown>,
   snapshot: PoolQuotaProjectionSnapshot,
-  currentAccountId?: string,
 ): boolean {
-  const buckets = payload.buckets;
-  if (!Array.isArray(buckets) || buckets.length === 0) {
-    return false;
-  }
+  if (!Array.isArray(payload.buckets)) return false;
 
   let modified = false;
-  for (const rawBucket of buckets) {
-    if (!rawBucket || typeof rawBucket !== 'object' || Array.isArray(rawBucket)) continue;
-    const bucket = rawBucket as Record<string, unknown>;
-    const modelId = typeof bucket.modelId === 'string' ? bucket.modelId : '';
-    if (!modelId) continue;
-
-    const liveFraction = clampFraction(bucket.remainingFraction ?? 0);
-    const liveResetTime = typeof bucket.resetTime === 'string' ? bucket.resetTime : undefined;
-    const samples: Array<{ remainingFraction: number; resetTime?: string }> = [];
-    let includedCurrent = false;
-
-    for (const acc of snapshot.accounts) {
-      if (currentAccountId && acc.accountId === currentAccountId) {
-        samples.push({ remainingFraction: liveFraction, resetTime: liveResetTime });
-        includedCurrent = true;
-        continue;
-      }
-      const entry = lookupModelEntry(acc.models, modelId);
-      if (entry) samples.push(entry);
-    }
-
-    if (!includedCurrent) {
-      samples.push({ remainingFraction: liveFraction, resetTime: liveResetTime });
-    }
-    if (samples.length <= 1) continue;
-
-    const aggregated = aggregateSamples(samples);
-    if (!aggregated) continue;
-
-    if (aggregated.remainingFraction !== liveFraction) {
-      bucket.remainingFraction = aggregated.remainingFraction;
-      modified = true;
-    }
-    if (aggregated.resetTime && aggregated.resetTime !== liveResetTime) {
-      bucket.resetTime = aggregated.resetTime;
-      modified = true;
-    }
+  for (const item of payload.buckets) {
+    const bucket = asRecord(item);
+    const modelId = stringValue(bucket?.modelId);
+    if (bucket && modelId && projectModelQuota(modelId, bucket, snapshot)) modified = true;
   }
-
   return modified;
 }
 
@@ -317,12 +227,11 @@ export function projectPoolQuotaPayload(
   endpointKind: QuotaProjectionEndpointKind,
   payload: unknown,
   snapshot: PoolQuotaProjectionSnapshot,
-  currentAccountId?: string,
 ): { modified: boolean; payload: unknown } {
   if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
     return { modified: false, payload };
   }
-  if (!snapshot || !Array.isArray(snapshot.accounts) || snapshot.accounts.length <= 1) {
+  if (!snapshot || !Array.isArray(snapshot.accounts) || snapshot.accounts.length === 0) {
     return { modified: false, payload };
   }
 
@@ -330,13 +239,13 @@ export function projectPoolQuotaPayload(
   let modified = false;
   switch (endpointKind) {
     case 'fetchAvailableModels':
-      modified = projectFetchAvailableModels(record, snapshot, currentAccountId);
+      modified = projectFetchAvailableModels(record, snapshot);
       break;
     case 'retrieveUserQuotaSummary':
-      modified = projectRetrieveUserQuotaSummary(record, snapshot, currentAccountId);
+      modified = projectRetrieveUserQuotaSummary(record, snapshot);
       break;
     case 'retrieveUserQuota':
-      modified = projectRetrieveUserQuota(record, snapshot, currentAccountId);
+      modified = projectRetrieveUserQuota(record, snapshot);
       break;
   }
 
@@ -348,10 +257,9 @@ export function projectPoolQuotaResponseBuffer(
   rawBuffer: Buffer,
   contentEncoding: string | string[] | undefined,
   snapshot: PoolQuotaProjectionSnapshot | undefined,
-  currentAccountId?: string,
 ): { body: Buffer; modified: boolean } {
   const endpointKind = getQuotaProjectionEndpointKind(urlPath);
-  if (!endpointKind || !snapshot || snapshot.accounts.length <= 1 || rawBuffer.length === 0) {
+  if (!endpointKind || !snapshot || snapshot.accounts.length === 0 || rawBuffer.length === 0) {
     return { body: rawBuffer, modified: false };
   }
 
@@ -367,7 +275,7 @@ export function projectPoolQuotaResponseBuffer(
     return { body: rawBuffer, modified: false };
   }
 
-  const result = projectPoolQuotaPayload(endpointKind, parsed, snapshot, currentAccountId);
+  const result = projectPoolQuotaPayload(endpointKind, parsed, snapshot);
   if (!result.modified) {
     return { body: rawBuffer, modified: false };
   }
@@ -388,13 +296,13 @@ export async function tryBufferAndProjectQuotaResponse(params: {
   res: { once?: (...args: any[]) => any; removeListener?: (...args: any[]) => any; destroyed?: boolean };
   isClientAborted: () => boolean;
   getSnapshot?: () => PoolQuotaProjectionSnapshot;
-  currentAccountId?: string;
 }): Promise<
   | { handled: false; initialChunk: Buffer | null }
   | { handled: true; aborted: true }
   | { handled: true; aborted: false; headers: http.IncomingHttpHeaders; body: Buffer }
 > {
-  if (params.statusCode !== 200 || !params.getSnapshot || !getQuotaProjectionEndpointKind(params.urlPath)) {
+  if (params.statusCode !== 200 || !params.getSnapshot || !getQuotaProjectionEndpointKind(params.urlPath)
+      || !params.headers['content-type']?.toLowerCase().startsWith('application/json')) {
     return { handled: false, initialChunk: params.firstChunk };
   }
 
@@ -474,12 +382,14 @@ export async function tryBufferAndProjectQuotaResponse(params: {
     rawPayload,
     params.headers['content-encoding'],
     params.getSnapshot(),
-    params.currentAccountId,
   );
   if (projected.modified) {
     const outHeaders: http.IncomingHttpHeaders = { ...params.headers };
     delete outHeaders['content-encoding'];
     delete outHeaders['transfer-encoding'];
+    delete outHeaders.etag;
+    delete outHeaders.digest;
+    delete outHeaders['content-digest'];
     outHeaders['content-length'] = String(projected.body.length);
     return { handled: true, aborted: false, headers: outHeaders, body: projected.body };
   }

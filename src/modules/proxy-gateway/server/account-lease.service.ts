@@ -387,7 +387,7 @@ export class AccountLeaseService implements OnModuleInit, OnModuleDestroy {
       ),
     };
   }
-  getPoolQuotaProjectionSnapshot(now = Date.now()) { return buildPoolQuotaProjectionSnapshot({ tokens: this.tokens, availabilityEntries: proxyModelAvailabilityStore.peekSnapshot(now), lockouts: this.rateLimitTracker.peekActiveLockouts(now), accountCooldownIds: this.limitPolicy.peekActiveAccountCooldowns(now).map((entry) => entry.accountId) }); }
+  getPoolQuotaProjectionSnapshot(now = Date.now()) { return buildPoolQuotaProjectionSnapshot({ tokens: this.tokens, availabilityEntries: proxyModelAvailabilityStore.peekSnapshot(now), lockouts: this.rateLimitTracker.peekActiveLockouts(now), accountCooldownIds: this.limitPolicy.peekActiveAccountCooldowns(now).map((entry) => entry.accountId) }, now); }
   private selectTemporaryBlock(
     ...entries: Array<TemporaryBlockSource | undefined>
   ): TemporaryBlockSource | undefined {

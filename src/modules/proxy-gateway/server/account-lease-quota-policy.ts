@@ -3,6 +3,8 @@ import type { CloudQuotaData } from '@/modules/cloud-account/types';
 import type { AccountLeaseTokenData } from './account-lease-token-types';
 import type { PoolAccountQuotaProjection, PoolModelQuotaEntry, PoolQuotaProjectionSnapshot } from './cloudcode-quota-projection';
 
+export const QUOTA_REFRESH_INTERVAL_MS = 10 * 60 * 1000;
+
 const THIRD_PARTY_QUOTA_GROUP_PATTERN = /claude|gpt|3p/i;
 const ARGON_QUOTA_GROUP_PATTERN = /argon/i;
 const GEMINI_QUOTA_GROUP_PATTERN = /gemini/i;
@@ -156,7 +158,8 @@ export function buildPoolQuotaProjectionSnapshot(params: {
   availabilityEntries: Array<{ accountId: string; modelId: string; unavailableUntil: number }>;
   lockouts: Array<{ accountId: string; modelId?: string; unavailableUntil: number }>;
   accountCooldownIds: Iterable<string>;
-}): PoolQuotaProjectionSnapshot {
+}, now: number): PoolQuotaProjectionSnapshot {
+  const refreshedSince = now - 2 * QUOTA_REFRESH_INTERVAL_MS;
   const availabilityByAccountModel = new Map(
     params.availabilityEntries.map((entry) => [`${entry.accountId}:${entry.modelId.toLowerCase()}`, entry] as const),
   );
@@ -172,7 +175,9 @@ export function buildPoolQuotaProjectionSnapshot(params: {
 
   const accounts: PoolAccountQuotaProjection[] = [];
   for (const [accountId, tokenData] of params.tokens.entries()) {
-    if (tokenData.status === 'expired' || accountCooldowns.has(accountId) || accountLockouts.has(accountId)) {
+    if (tokenData.status === 'expired' || tokenData.quota?.is_forbidden ||
+        (tokenData.last_successful_quota_refresh_at ?? 0) < refreshedSince ||
+        accountCooldowns.has(accountId) || accountLockouts.has(accountId)) {
       continue;
     }
 

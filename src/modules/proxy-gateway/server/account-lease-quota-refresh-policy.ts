@@ -2,7 +2,7 @@ import type { AccountLeaseAccountStore, AccountLeaseUpstream } from './account-l
 import type { CloudQuotaData } from '@/modules/cloud-account/types';
 import { tryRecordQuotaSnapshot } from '@/observability/request-history';
 import { isAICreditsAuthenticationError } from '@/modules/cloud-account/services/ai-credits-authentication-error';
-import { buildAccountLeaseQuotaSnapshot } from './account-lease-quota-policy';
+import { buildAccountLeaseQuotaSnapshot, QUOTA_REFRESH_INTERVAL_MS } from './account-lease-quota-policy';
 import type { AccountLeaseTokenData } from './account-lease-token-types';
 import { RateLimitReason } from './rate-limit-tracker';
 import { proxyModelAvailabilityStore } from './proxy-model-availability-store';
@@ -44,7 +44,7 @@ interface AccountLeaseQuotaRefreshPolicyOptions {
   logger: AccountLeaseQuotaRefreshLogger;
 }
 
-export const QUOTA_REFRESH_INTERVAL_MS = 10 * 60 * 1000;
+export { QUOTA_REFRESH_INTERVAL_MS } from './account-lease-quota-policy';
 const QUOTA_REFRESH_FAILURE_COOLDOWN_MS = 60 * 1000;
 const QUOTA_REFRESH_FORCE_COOLDOWN_MS = 60 * 1000;
 const QUOTA_REFRESH_CONCURRENCY = 2;

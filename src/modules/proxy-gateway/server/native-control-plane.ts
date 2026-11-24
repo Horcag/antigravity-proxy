@@ -5,6 +5,7 @@ import { Transform } from 'node:stream';
 import { getServerConfig } from '../../../server/server-config';
 import { parseTargetAuthority } from './cert/ca-manager';
 import { composeAttemptRequest } from './cloudcode-request-adapter';
+import { tryBufferAndProjectQuotaResponse, type PoolQuotaProjectionSnapshot } from './cloudcode-quota-projection';
 
 import { isNativeControlPlaneRequest } from '../../../shared/native-operations';
 export { isNativeControlPlaneRequest } from '../../../shared/native-operations';
@@ -14,6 +15,7 @@ export async function forwardNativeControlPlane(
   res: http.ServerResponse | http2.Http2ServerResponse,
   targetHost: string,
   urlPath: string,
+  getQuotaSnapshot?: () => PoolQuotaProjectionSnapshot,
 ): Promise<void> {
   if (!parseTargetAuthority(targetHost) || !isNativeControlPlaneRequest(req.method || 'POST', urlPath)) {
     throw new Error('Native control destination is not permitted');
@@ -94,10 +96,26 @@ export async function forwardNativeControlPlane(
           rawBody: Buffer.alloc(0), reqHeaders: incoming.headers, targetHost, method: 'GET', urlPath,
         }).headers;
         delete responseHeaders.host;
-        try { (res as http.ServerResponse).writeHead(incoming.statusCode ?? 502, responseHeaders); } catch { fail(502); return; }
-        incoming.once('error', () => fail(502));
-        incoming.once('aborted', () => fail(502));
-        incoming.pipe(res);
+        const statusCode = incoming.statusCode ?? 502;
+        const downstream = res as http.ServerResponse;
+        const relay = async () => {
+          const projected = await tryBufferAndProjectQuotaResponse({
+            urlPath, statusCode, headers: responseHeaders, firstChunk: null,
+            bodyStream: incoming, req, res, isClientAborted: () => settled, getSnapshot: getQuotaSnapshot,
+          });
+          if (settled || (projected.handled && projected.aborted)) return;
+          if (projected.handled) {
+            downstream.writeHead(statusCode, projected.headers);
+            res.end(projected.body);
+            return;
+          }
+          downstream.writeHead(statusCode, responseHeaders);
+          incoming.once('error', () => fail(502));
+          incoming.once('aborted', () => fail(502));
+          if (projected.initialChunk) downstream.write(projected.initialChunk);
+          incoming.pipe(res);
+        };
+        void relay().catch(() => fail(502));
       });
       upstream.once('error', () => fail(502));
       req.pipe(limiter).pipe(upstream);

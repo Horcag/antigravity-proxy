@@ -6,6 +6,7 @@ import type { AddressInfo } from 'node:net';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { CloudCodeFailoverGateway } from '../../modules/proxy-gateway/server/cloudcode-failover-gateway';
 import { isNativeControlPlaneRequest } from '../../modules/proxy-gateway/server/native-control-plane';
+import type { PoolQuotaProjectionSnapshot } from '../../modules/proxy-gateway/server/cloudcode-quota-projection';
 import { ProxyConfigSchema } from '../../modules/config/types';
 import { setServerConfig } from '../../server/server-config';
 
@@ -26,7 +27,10 @@ afterEach(async () => {
   })));
 });
 
-async function setup(status = 200, hang = false) {
+async function setup(status = 200, hang = false, quota?: {
+  snapshot: PoolQuotaProjectionSnapshot;
+  responses: Record<string, unknown>;
+}) {
   configureRequestHistory(':memory:');
   const calls: Array<{ headers: http.IncomingHttpHeaders; body: Buffer; url?: string }> = [];
   let reportReceived!: () => void;
@@ -41,6 +45,11 @@ async function setup(status = 200, hang = false) {
     reportReceived();
     if (!hang) {
       res.writeHead(status, { 'content-type': 'application/json', 'x-upstream-result': 'original' });
+      const quotaPayload = quota?.responses[req.url ?? ''];
+      if (quotaPayload) {
+        res.end(JSON.stringify(quotaPayload));
+        return;
+      }
       res.end(status === 403 ? '{"error":{"message":"TOS_VIOLATION"}}' : '{"userTier":"PAID"}');
     }
   });
@@ -49,7 +58,9 @@ async function setup(status = 200, hang = false) {
     expect(options.port).toBe(443);
     return http.request({ ...options, hostname: '127.0.0.1', port: upstreamPort }, callback);
   }) as typeof https.request);
-  const leases = { getNextToken: vi.fn().mockResolvedValue(null), getAccountCount: vi.fn(() => 0) };
+  const leases = { getNextToken: vi.fn().mockResolvedValue(null), getAccountCount: vi.fn(() => 0),
+    ...(quota ? { getPoolQuotaProjectionSnapshot: vi.fn(() => quota.snapshot) } : {}),
+  };
   const gateway = new CloudCodeFailoverGateway(leases as never);
   const port = await listen((req, res) => { observeNativeRequest(req, res, () => { void gateway.handleRequest(req, res); }); });
   return { calls, transport, leases, port, received, upstreamClosed };
@@ -93,6 +104,47 @@ describe('native control-plane separation', () => {
     expect(calls[0].body.equals(body)).toBe(true);
     expect(leases.getNextToken).not.toHaveBeenCalled();
     expect(getRequestHistory().items[0]).toMatchObject({ request_kind: 'service', authorization_source: 'client', requested_model: null, account_id: null });
+  });
+
+  it('reports the routed pool to native quota and model requests using the original control credentials', async () => {
+    const summaryRoute = '/v1internal:retrieveUserQuotaSummary';
+    const modelsRoute = '/v1internal:fetchAvailableModels';
+    const modelId = 'gemini-4-neon-high';
+    const group = 'Gemini Models';
+    const { port, calls, leases } = await setup(200, false, {
+      snapshot: { accounts: [{
+        accountId: 'pooled-account',
+        models: { [modelId]: { remainingFraction: 0.62, resetTime: '2026-11-24T11:00:00Z' } },
+        quotaGroups: [{ display_name: group, buckets: [
+          { bucket_id: 'gemini-5h', window: '5h', remaining_fraction: 0.78, reset_time: '2026-11-24T11:00:00Z' },
+          { bucket_id: 'gemini-weekly', window: 'weekly', remaining_fraction: 0.62, reset_time: '2026-12-01T04:48:31Z' },
+        ] }],
+      }] },
+      responses: {
+        [summaryRoute]: { groups: [{ displayName: group, buckets: [
+          { bucketId: 'gemini-5h', window: '5h', resetTime: '2026-11-24T09:48:31Z' },
+          { bucketId: 'gemini-weekly', window: 'weekly', remainingFraction: 0.73 },
+        ] }] },
+        [modelsRoute]: { models: { [modelId]: { displayName: 'Neon', quotaInfo: { resetTime: '2026-11-24T09:48:31Z' } } } },
+      },
+    });
+
+    const summary = await request(port, summaryRoute);
+    expect(summary.status).toBe(200);
+    expect(summary.headers['content-length']).toBe(String(Buffer.byteLength(summary.body)));
+    expect(JSON.parse(summary.body).groups[0].buckets).toMatchObject([
+      { bucketId: 'gemini-5h', remainingFraction: 0.78, resetTime: '2026-11-24T11:00:00Z' },
+      { bucketId: 'gemini-weekly', remainingFraction: 0.62 },
+    ]);
+    const models = await request(port, modelsRoute);
+    expect(JSON.parse(models.body).models[modelId]).toMatchObject({
+      displayName: 'Neon', quotaInfo: { remainingFraction: 0.62, resetTime: '2026-11-24T11:00:00Z' },
+    });
+    const identity = await request(port, '/v1internal:loadCodeAssist');
+    expect(identity.body).toBe('{"userTier":"PAID"}');
+    expect(leases.getPoolQuotaProjectionSnapshot).toHaveBeenCalledTimes(2);
+    expect(leases.getNextToken).not.toHaveBeenCalled();
+    expect(calls.map(({ headers }) => headers.authorization)).toEqual(Array(3).fill('Bearer original-user-token'));
   });
 
   it('returns the original upstream 403 without retry or pool fallback', async () => {

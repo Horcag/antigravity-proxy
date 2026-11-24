@@ -79,6 +79,11 @@ rotation proxy, and existing caller bypasses are preserved. The system service
 restarts after unexpected clean exits as well as failures; `systemctl stop` still
 stops it explicitly.
 
+For native clients connected through the proxy, model and usage responses use the
+same managed account pool as generation. The Gemini five-hour and weekly windows
+contribute together only when a routable account has remaining quota in both.
+Sign-in and credit settings remain scoped to the account selected in Antigravity.
+
 ## Build
 
 ```bash

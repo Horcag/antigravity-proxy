@@ -23,7 +23,6 @@ import { classifyUpstreamFailure, safeDecodeGrpcMessage, type FailureEvidence } 
 import { evaluateRetryDecision } from './upstream-retry-decision'; import { observeClientUserAgent } from './request-user-agent';
 import { logUpstreamFailure, sanitizeLogString } from './cloudcode-diagnostics';
 import { formatPoolCapacityError, formatTerminalDownstreamError, resolveHasAlternativeAccounts } from './cloudcode-terminal-response';
-import { tryBufferAndProjectQuotaResponse } from './cloudcode-quota-projection';
 export { isVerifiedSessionKey, isHintSessionKey };
 export type ProtocolFailureCategory = 'inspection-limit' | 'unsupported-encoding' | 'malformed-upstream-message' | 'deadline-exceeded' | 'account-quota' | 'upstream-transient';
 export interface ProtocolFrameDecision {
@@ -114,7 +113,10 @@ export class CloudCodeFailoverGateway {
     const targetHost = parsedAuthority.hostname;
     if (isNativeControlPlaneRequest(method, urlPath)) {
       receiptOwner.expectDownstreamCommit('validated_response');
-      await forwardNativeControlPlane(req, res, targetHost, urlPath);
+      const leases = this.accountLeaseService;
+      const getQuotaSnapshot = typeof leases?.getPoolQuotaProjectionSnapshot === 'function'
+        ? () => leases.getPoolQuotaProjectionSnapshot() : undefined;
+      await forwardNativeControlPlane(req, res, targetHost, urlPath, getQuotaSnapshot);
       return;
     }
     const requestAbortController = new AbortController(), LOGICAL_REQUEST_DEADLINE_MS = (getServerConfig()?.request_timeout ?? 120) * 1000, affinityOwnerTimeoutMs = LOGICAL_REQUEST_DEADLINE_MS + 5000;
@@ -766,7 +768,7 @@ export class CloudCodeFailoverGateway {
           bodyStream.destroy();
           return deadlineWriteFailure ? Promise.reject(deadlineWriteFailure) : undefined;
         }
-        let firstChunk = firstChunkResult.buffer;
+        const firstChunk = firstChunkResult.buffer;
         const frameDecision = firstChunkResult.decision;
         switch (frameDecision.state) {
           case 'VALIDATED_ERROR': {
@@ -874,13 +876,7 @@ export class CloudCodeFailoverGateway {
               }
             }
             activeCompleteAffinityPlacement?.('committed'); activeCompleteAffinityPlacement = undefined; activeAbortMigration = undefined;
-            const projected = await tryBufferAndProjectQuotaResponse({ urlPath: attemptUrlPath, statusCode, headers, firstChunk, bodyStream, req, res, isClientAborted: () => clientAborted, getSnapshot: typeof this.accountLeaseService?.getPoolQuotaProjectionSnapshot === 'function' ? () => this.accountLeaseService!.getPoolQuotaProjectionSnapshot() : undefined, currentAccountId: account?.id });
-            if (projected.handled) {
-              if (projected.aborted) { releaseActiveLease(); return deadlineWriteFailure ? Promise.reject(deadlineWriteFailure) : undefined; }
-              upstreamResponseSelected = true; receiptOwner.expectDownstreamCommit('validated_response'); activeStopCandidateRenewal?.(); clearLogicalDeadline();
-              writeDownstream('validated_response', statusCode, projected.headers, projected.body); releaseActiveLease(); return;
-            }
-            firstChunk = projected.initialChunk; upstreamResponseSelected = true; receiptOwner.expectDownstreamCommit('validated_response'); activeStopCandidateRenewal?.(); writeDownstreamHeaders('validated_response', statusCode, headers); clearLogicalDeadline(); break;
+            upstreamResponseSelected = true; receiptOwner.expectDownstreamCommit('validated_response'); activeStopCandidateRenewal?.(); writeDownstreamHeaders('validated_response', statusCode, headers); clearLogicalDeadline(); break;
           }
         }
         const { responseUsage, onStreamEnd } = createNativeRelayEnd(res, bodyStream, headers, endDownstream, rejectAndTerminateDownstream, clearLogicalDeadline);
