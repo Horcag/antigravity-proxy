@@ -1,10 +1,10 @@
 import type { AccountLeaseAccountStore, AccountLeaseUpstream } from './account-lease-adapters';
-import type { CloudQuotaData } from '@/modules/cloud-account/types';
+import type { CloudQuotaData, CloudQuotaModelInfo } from '@/modules/cloud-account/types';
 import { tryRecordQuotaSnapshot } from '@/observability/request-history';
 import { isAICreditsAuthenticationError } from '@/modules/cloud-account/services/ai-credits-authentication-error';
 import { buildAccountLeaseQuotaSnapshot, QUOTA_REFRESH_INTERVAL_MS } from './account-lease-quota-policy';
-import type { AccountLeaseTokenData } from './account-lease-token-types';
-import { RateLimitReason } from './rate-limit-tracker';
+import { normalizeModelId, type AccountLeaseTokenData } from './account-lease-token-types';
+import { RateLimitReason, type RateLimitTracker } from './rate-limit-tracker';
 import { proxyModelAvailabilityStore } from './proxy-model-availability-store';
 
 interface AccountLeaseQuotaRefreshLogger {
@@ -34,12 +34,7 @@ interface AccountLeaseQuotaRefreshPolicyOptions {
     tokenData: AccountLeaseTokenData,
     nowSeconds: number,
   ) => Promise<boolean>;
-  setLockoutUntilIso: (
-    accountId: string,
-    resetTime: string,
-    reason: RateLimitReason,
-    model?: string,
-  ) => boolean;
+  getRateLimitTracker: () => RateLimitTracker;
   suspendAccount: (accountId: string) => Promise<void>;
   logger: AccountLeaseQuotaRefreshLogger;
 }
@@ -48,6 +43,11 @@ export { QUOTA_REFRESH_INTERVAL_MS } from './account-lease-quota-policy';
 const QUOTA_REFRESH_FAILURE_COOLDOWN_MS = 60 * 1000;
 const QUOTA_REFRESH_FORCE_COOLDOWN_MS = 60 * 1000;
 const QUOTA_REFRESH_CONCURRENCY = 2;
+
+function hasReportedRemainingQuota(modelQuota: CloudQuotaModelInfo | undefined): boolean {
+  const fraction = modelQuota?.remaining_fraction ?? 0;
+  return fraction > 0 && fraction <= 1;
+}
 
 export class AccountLeaseQuotaRefreshPolicy {
   private readonly accountRefreshLocks = new Map<string, Promise<boolean | null>>();
@@ -100,13 +100,14 @@ export class AccountLeaseQuotaRefreshPolicy {
   ): boolean {
     const tokenData = this.options.getTokenCache().get(accountId);
     // A scheduled reset by itself says nothing about exhaustion.
-    if (!model || tokenData?.model_quotas[model] !== 0) {
+    if (!model || tokenData?.model_quotas[model] !== 0 ||
+      hasReportedRemainingQuota(tokenData.quota?.models[model])) {
       return false;
     }
 
     const resetTime = tokenData.model_reset_times[model];
     return Date.parse(resetTime) > Date.now() &&
-      this.options.setLockoutUntilIso(accountId, resetTime, reason, model);
+      this.options.getRateLimitTracker().setLockoutUntilIso(accountId, resetTime, reason, model);
   }
 
   async refreshQuotaCatalog(options: {
@@ -362,6 +363,14 @@ export class AccountLeaseQuotaRefreshPolicy {
     tokenData.model_forwarding_rules = extractedState.modelForwardingRules;
     const tokenCache = this.options.getTokenCache();
     tokenCache.set(accountId, tokenData);
+    // A later catalog response can report usable quota even when its display percentage is zero.
+    const tracker = this.options.getRateLimitTracker();
+    for (const [model, quota] of Object.entries(quotaSnapshot.models)) {
+      const modelId = normalizeModelId(model);
+      if (modelId && hasReportedRemainingQuota(quota)) {
+        tracker.clearStaleQuotaLockout(accountId, modelId, refreshedAt - QUOTA_REFRESH_INTERVAL_MS);
+      }
+    }
     proxyModelAvailabilityStore.clearCapabilityFailuresForModels(
       accountId,
       Object.keys(extractedState.modelQuotas),

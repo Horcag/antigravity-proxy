@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AdminService } from '@/admin/admin.service';
 import { CloudAccountRepo } from '@/modules/cloud-account/persistence/cloudHandler';
+import { GoogleAPIService } from '@/modules/cloud-account/services/GoogleAPIService';
 import type { CloudAccount } from '@/modules/cloud-account/types';
 import { AccountLeaseService } from '@/modules/proxy-gateway/server/account-lease.service';
 import { createMigrationAuthorization } from '@/modules/proxy-gateway/server/cache-affinity-coordinator';
@@ -185,6 +186,45 @@ describe('AccountLeaseService cache affinity fences', () => {
     expect(service.authorizeBoundSessionMigration(sessionKey, 'gemini-2.5-pro', 'req-owner')).toMatchObject({
       reason, sessionKey, ownerRequestId: 'req-owner', expectedGeneration: 1,
     });
+  });
+
+  it.each([
+    { fraction: 0.0019, elapsed: 600_000, retryAfter: undefined, recovered: true },
+    { fraction: 0, elapsed: 600_000, retryAfter: undefined, recovered: false },
+    { fraction: 0.0019, elapsed: 60_000, retryAfter: undefined, recovered: false },
+    { fraction: 0.0019, elapsed: 600_000, retryAfter: '86400', recovered: false },
+  ])('reconciles an older Neon High quota lock with a fresh exact-model fraction (%j)', async ({
+    fraction, elapsed, retryAfter, recovered,
+  }) => {
+    vi.useFakeTimers();
+    try {
+      const model = 'gemini-4-neon-high';
+      const resetTime = new Date(Date.now() + 86_400_000).toISOString();
+      const tokens = (service as any).tokens as Map<string, any>;
+      for (const token of tokens.values()) {
+        token.model_quotas = { [model]: 0 };
+        token.model_reset_times = { [model]: resetTime };
+        token.model_forwarding_rules = {};
+      }
+      const body = JSON.stringify({ error: { details: [{ reason: 'QUOTA_EXHAUSTED', metadata: { quotaResetDelay: '24h' } }] } });
+      for (const accountId of tokens.keys()) {
+        await service.markFromUpstreamError({ accountIdOrEmail: accountId, status: 429, model, body, retryAfter });
+      }
+      expect(service.getPoolCapacityFailure(model)?.reason).toBe('quota_exhausted');
+      vi.spyOn(CloudAccountRepo, 'updateQuotaIfCurrent').mockReturnValue(true);
+      vi.spyOn(GoogleAPIService, 'fetchQuota').mockImplementation(async (accessToken) => ({
+        models: { [model]: { percentage: 0, resetTime, remaining_fraction: accessToken === 'access-acc-1' ? fraction : 0 } },
+      }));
+
+      vi.advanceTimersByTime(elapsed);
+      await expect(service.refreshQuotaCatalog({ force: true })).resolves.toMatchObject({ refreshed: 2 });
+      const lease = await service.acquireAttemptLease({ model });
+      expect(lease?.account.id).toBe(recovered ? 'acc-1' : undefined);
+      expect(service.getPoolCapacityFailure(model)?.reason).toBe(recovered ? undefined : 'quota_exhausted');
+      lease?.releaseReservation();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('authorizes pre-dispatch migration for an incompatible bound model and does not authorize healthy failback', async () => {

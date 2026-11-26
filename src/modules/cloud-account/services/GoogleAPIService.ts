@@ -18,6 +18,7 @@ import {
   isAICreditsAuthenticationError,
 } from './ai-credits-authentication-error';
 import { isStrictAuthenticationFailure } from './strict-authentication-classifier';
+import type { CloudQuotaModelInfo } from '../types';
 
 // --- Constants & Config ---
 const URLS = {
@@ -176,18 +177,7 @@ export interface QuotaData {
   quota_groups?: QuotaGroup[];
 }
 
-export interface ModelQuotaInfo {
-  percentage: number;
-  resetTime: string;
-  display_name?: string;
-  supports_images?: boolean;
-  supports_thinking?: boolean;
-  thinking_budget?: number;
-  recommended?: boolean;
-  max_tokens?: number;
-  max_output_tokens?: number;
-  supported_mime_types?: Record<string, boolean>;
-}
+export type ModelQuotaInfo = CloudQuotaModelInfo;
 
 export interface QuotaBucket {
   bucket_id: string;
@@ -339,6 +329,7 @@ function toModelQuotaInfo(modelName: string, info: ModelInfoRaw): ModelQuotaInfo
   const fraction = info.quotaInfo.remainingFraction ?? 0;
   return {
     percentage: Math.floor(fraction * 100),
+    remaining_fraction: fraction,
     resetTime: info.quotaInfo.resetTime || '',
     display_name: info.displayName,
     supports_images: info.supportsImages,

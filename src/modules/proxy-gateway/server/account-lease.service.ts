@@ -154,8 +154,7 @@ export class AccountLeaseService implements OnModuleInit, OnModuleDestroy {
         this.hydrationPolicy.refreshSelectedTokenIfNeeded(accountId, tokenData, nowSeconds),
       hydrateTokenAfterAuthFailure: (accountId, tokenData, nowSeconds) =>
         this.hydrationPolicy.refreshSelectedTokenAfterAuthFailure(accountId, tokenData, nowSeconds),
-      setLockoutUntilIso: (accountId, resetTime, reason, model) =>
-        this.rateLimitTracker.setLockoutUntilIso(accountId, resetTime, reason, model),
+      getRateLimitTracker: () => this.rateLimitTracker,
       logger: this.logger,
     });
     this.tokenCache = new AccountLeaseTokenCache({
