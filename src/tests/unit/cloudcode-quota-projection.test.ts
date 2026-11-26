@@ -125,14 +125,16 @@ describe('cloudcode-quota-projection', () => {
     expect(buckets[1].remainingFraction).toBe(0.9);
   });
 
-  it('does not combine positive 5h and weekly windows across different accounts', () => {
+  it.each([1, 0])('uses one account for both windows when the other 5h fraction is %s', (fiveHourFraction) => {
     const [exhausted5h, usable] = multiAccountSnapshot.accounts;
     const exhaustedWeek = {
       ...usable,
       quotaGroups: usable.quotaGroups.map((group) => ({
         ...group,
         buckets: group.buckets.map((bucket) => ({
-          ...bucket, remaining_fraction: bucket.window === 'weekly' ? 0 : bucket.remaining_fraction,
+          ...bucket,
+          remaining_fraction: bucket.window === 'weekly' ? 0 : fiveHourFraction,
+          reset_time: bucket.window === '5h' ? '2026-11-23T08:00:00Z' : bucket.reset_time,
         })),
       })),
     };
@@ -141,7 +143,7 @@ describe('cloudcode-quota-projection', () => {
       { bucketId: 'gemini-weekly', window: 'weekly', remainingFraction: 0.73 },
     ] }] };
     expect(projectPoolQuotaPayload('retrieveUserQuotaSummary', upstream, {
-      accounts: [exhausted5h, exhaustedWeek],
+      accounts: [exhaustedWeek, exhausted5h],
     })).toMatchObject({ modified: true, payload: { groups: [{ buckets: [
       { bucketId: 'gemini-5h', remainingFraction: 0 },
       { bucketId: 'gemini-weekly', remainingFraction: 0.5 },

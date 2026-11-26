@@ -208,12 +208,15 @@ function projectRetrieveUserQuotaSummary(
         const complete = windows.map((window) => candidateBuckets.get(window));
         if (!complete.every((bucket) => bucket !== undefined)) return [];
         const hasQuota = complete.every((bucket) => clampFraction(bucket.remaining_fraction) > 0);
-        return [{ buckets: complete, hasQuota, hasModelCapacity }];
+        const blockingWindows = complete.filter((bucket) => clampFraction(bucket.remaining_fraction) === 0);
+        const availableAt = Math.max(...blockingWindows.map((bucket) => parseTimestampMs(bucket.reset_time) ?? Infinity));
+        return [{ buckets: complete, hasQuota, hasModelCapacity, availableAt }];
       });
     });
     // Quota on different accounts cannot satisfy the two windows together.
     const usable = candidates.filter(({ hasQuota, hasModelCapacity }) => hasQuota && hasModelCapacity);
-    const exhausted = candidates.find(({ hasQuota }) => !hasQuota);
+    const exhausted = candidates.filter(({ hasQuota }) => !hasQuota)
+      .sort((a, b) => a.availableAt - b.availableAt)[0];
     const selected = usable.length > 0 ? usable : exhausted ? [exhausted] : [];
 
     for (const [index, bucket] of buckets.entries()) {

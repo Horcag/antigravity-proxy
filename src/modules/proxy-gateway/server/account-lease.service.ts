@@ -41,7 +41,7 @@ import {
 import { AccountLeaseConfigPolicy } from './account-lease-config-policy';
 import { proxyModelAvailabilityStore } from './proxy-model-availability-store';
 import { AccountPerformancePolicy } from './account-performance-policy';
-import { CaManager } from './cert/ca-manager'; import { waitForAdmissionSlot } from './admission-wait'; import { buildPoolQuotaProjectionSnapshot } from './account-lease-quota-policy';
+import { CaManager } from './cert/ca-manager'; import { waitForAdmissionSlot } from './admission-wait'; import { buildPoolQuotaProjectionSnapshot, getModelQuotaBlockDeadline } from './account-lease-quota-policy';
 import {
   authorizesMigration,
   CacheAffinityCoordinator,
@@ -238,14 +238,14 @@ export class AccountLeaseService implements OnModuleInit, OnModuleDestroy {
       ...this.rateLimitTracker.peekActiveLockouts(now), ...this.limitPolicy.peekActiveAccountCooldowns(now)];
     return resolveAccountPoolCapacityFailure([...this.tokens.entries()]
       .filter(([, token]) => token.status !== 'expired')
-      .map(([accountId]) => {
+      .map(([accountId, token]) => {
         const requestable = this.modelPolicy.isModelRequestableForAccount(accountId, model, { now, readOnly: true });
         const effectiveModel = this.modelPolicy.resolveDynamicModelForAccount(accountId, model, false, !requestable);
         return {
           availability: this.modelPolicy.getModelAvailabilityForAccount(accountId, model, { now, readOnly: true }),
           blocks: blocks.filter((block) => block.accountId === accountId &&
             (!('modelId' in block) || !block.modelId || block.modelId === effectiveModel || (!requestable && block.modelId === model)))
-            .map((block) => ({ ...block, reason: block.reason === 'rate_limit_exceeded' ? 'rate_limited' : block.reason })),
+            .map((block) => ({ reason: block.reason === 'rate_limit_exceeded' ? 'rate_limited' : block.reason, unavailableUntil: getModelQuotaBlockDeadline(token, 'modelId' in block ? block.modelId : undefined, block, now) })),
         };
       }), now);
   }
