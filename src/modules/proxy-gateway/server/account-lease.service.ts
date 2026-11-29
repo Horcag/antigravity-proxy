@@ -76,6 +76,7 @@ export class Mutex {
   }
 }
 export interface GetNextTokenOptions {
+  requiredAccountId?: string;
   sessionKey?: string;
   excludeAccountIds?: string[];
   model?: string;
@@ -502,7 +503,8 @@ export class AccountLeaseService implements OnModuleInit, OnModuleDestroy {
           if (options?.signal?.aborted) { abortAffinityPlacement(); return null; }
         }
       }
-      let candidateAccountPool = await this.buildCurrentCandidatePool(model, excludedAccountIds, Boolean(options?.allowUnadvertisedModelFallback));
+      const candidates = () => this.buildCurrentCandidatePool(model, excludedAccountIds, Boolean(options?.allowUnadvertisedModelFallback), options?.requiredAccountId);
+      let candidateAccountPool = await candidates();
       const isStickyAvailable = stickyForWait && candidateAccountPool.some(([id]) => id === stickyForWait.accountId);
       const isMigratingTargetAvailable = stickyForWait?.state === 'migrating' && stickyForWait.migratingToAccountId && candidateAccountPool.some(([id]) => id === stickyForWait.migratingToAccountId);
       const migrationAuthorized = authorizesMigration(options?.migrationAuthorization, sessionKey, stickyForWait, options?.requestId);
@@ -521,7 +523,7 @@ export class AccountLeaseService implements OnModuleInit, OnModuleDestroy {
           if (options?.signal?.aborted || Date.now() >= deadline) { abortAffinityPlacement(); return null; }
           await waitForAdmissionSlot(Math.min(25, Math.max(1, deadline - Date.now())), options?.signal);
           if (options?.signal?.aborted) { abortAffinityPlacement(); return null; }
-          candidateAccountPool = await this.buildCurrentCandidatePool(model, excludedAccountIds, Boolean(options?.allowUnadvertisedModelFallback));
+          candidateAccountPool = await candidates();
           if (!candidateAccountPool.some(([accountId]) => accountId === stickyBinding.accountId)) break;
         }
       }
@@ -536,7 +538,7 @@ export class AccountLeaseService implements OnModuleInit, OnModuleDestroy {
         const isCurrentMigratingAvailable = currentBinding?.state === 'migrating' && currentBinding.migratingToAccountId && candidateAccountPool.some(([id]) => id === currentBinding.migratingToAccountId);
         const effectiveStickyId = (currentBinding?.state === 'migrating' && isCurrentMigratingAvailable) ? currentBinding.migratingToAccountId : (isCurrentStickyAvailable ? currentBinding?.accountId : undefined);
         if (currentBinding && options?.deferSessionBinding && !currentMigrationAuthorized) {
-          const freshCandidates = await this.buildCurrentCandidatePool(model, excludedAccountIds, Boolean(options?.allowUnadvertisedModelFallback));
+          const freshCandidates = await candidates();
           candidateAccountPool = effectiveStickyId && freshCandidates.some(([id]) => id === effectiveStickyId) ? freshCandidates.filter(([accountId]) => accountId === effectiveStickyId) : freshCandidates;
         }
         const boundCandidate = effectiveStickyId && !currentMigrationAuthorized && !(
@@ -552,7 +554,7 @@ export class AccountLeaseService implements OnModuleInit, OnModuleDestroy {
         }
         selectedTokenEntry = await this.selectionPolicy.selectCandidate({
           allTokens: candidateAccountPool,
-          getCurrentCandidates: () => this.buildCurrentCandidatePool(model, excludedAccountIds, Boolean(options?.allowUnadvertisedModelFallback)),
+          getCurrentCandidates: candidates,
           sessionKey,
           skipWait: true,
           model,
@@ -619,11 +621,6 @@ export class AccountLeaseService implements OnModuleInit, OnModuleDestroy {
         hydrationPromise.catch(() => {});
         finalized = await Promise.race([hydrationPromise, abortPromise]);
         if (options?.signal?.aborted || !finalized) {
-          releaseReservationOnce();
-          abortAffinityPlacement();
-          return null;
-        }
-        if (!finalized) {
           releaseReservationOnce();
           abortAffinityPlacement();
           return null;
@@ -717,8 +714,8 @@ export class AccountLeaseService implements OnModuleInit, OnModuleDestroy {
     }
     return available.length > 0 ? available : unknown;
   }
-  private async buildCurrentCandidatePool(model: string | undefined, excludedAccountIds: ReadonlySet<string>, allowUnadvertisedModelFallback = false): Promise<TokenEntry[]> {
-    const activeTokens = () => Array.from(this.tokens.entries()).filter(([, token]) => token.status !== 'expired');
+  private async buildCurrentCandidatePool(model: string | undefined, excludedAccountIds: ReadonlySet<string>, allowUnadvertisedModelFallback = false, requiredAccountId?: string): Promise<TokenEntry[]> {
+    const activeTokens = () => Array.from(this.tokens.entries()).filter(([id, token]) => token.status !== 'expired' && (!requiredAccountId || id === requiredAccountId));
     let modelCapableAccountPool = this.selectModelCapableAccounts(activeTokens(), model);
     if (model && modelCapableAccountPool.length === 0) {
       await this.refreshQuotaCatalog({ force: true, model });

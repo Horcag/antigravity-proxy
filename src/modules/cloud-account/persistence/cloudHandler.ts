@@ -1,6 +1,7 @@
 import { accountAccessCheckIdentity, type AccountAccessCheck } from '../access-check';
 import { needsAccountReview } from '../account-review';
 import Database from 'better-sqlite3';
+import { createHash } from 'node:crypto';
 import { CloudAccount, CloudAccountSchema, CloudQuotaData } from '@/modules/cloud-account/types';
 import { decryptJson, encryptJson } from '@/shared/security/encryption';
 import { getDatabasePath } from '@/shared/paths';
@@ -60,6 +61,9 @@ export class CloudAccountRepo {
     database.exec(`CREATE TABLE IF NOT EXISTS account_access_checks (
       account_id TEXT PRIMARY KEY, result_json TEXT NOT NULL
     )`);
+    database.exec(`CREATE TABLE IF NOT EXISTS native_session_pins (
+      session_hash TEXT PRIMARY KEY, account_id TEXT NOT NULL, identity_hash TEXT NOT NULL
+    )`);
     this.database = database;
     return database;
   }
@@ -80,6 +84,26 @@ export class CloudAccountRepo {
       is_active: Boolean(row.is_active),
       proxy_url: row.proxy_url ?? undefined,
     });
+  }
+
+  static nativeSessionAccount(sessionKey: string): string | undefined {
+    const hash = createHash('sha256').update(sessionKey).digest('hex');
+    return this.getDatabase().prepare('SELECT account_id FROM native_session_pins WHERE session_hash = ?')
+      .pluck().get(hash) as string | undefined;
+  }
+
+  /** Commit ownership before any conversation data can be sent, including a failed first attempt. */
+  static claimNativeSession(sessionKey: string, account: CloudAccount): boolean {
+    if (!account.id || !account.email?.trim() || !account.provider || !account.token?.access_token) return false;
+    const hash = createHash('sha256').update(sessionKey).digest('hex');
+    const identity = createHash('sha256').update(JSON.stringify([account.provider, account.email.trim().toLowerCase()])).digest('hex');
+    const db = this.getDatabase();
+    return db.transaction(() => {
+      db.prepare('INSERT INTO native_session_pins VALUES (?, ?, ?) ON CONFLICT(session_hash) DO NOTHING')
+        .run(hash, account.id, identity);
+      return !!db.prepare('SELECT 1 FROM native_session_pins WHERE session_hash = ? AND account_id = ? AND identity_hash = ?')
+        .get(hash, account.id, identity);
+    }).immediate();
   }
 
   static async getAccounts(): Promise<CloudAccount[]> {

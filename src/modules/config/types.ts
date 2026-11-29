@@ -39,6 +39,7 @@ export const ProxyConfigSchema = z.object({
   max_concurrency_per_account: z.number().int().positive().nullable().optional().transform((val) => val ?? 8).default(8),
   max_wait_seconds: z.number().nonnegative().nullable().optional().transform((val) => val ?? 2).default(2),
   preferred_account_id: z.string().nullable().optional().transform((val) => val ?? '').default(''),
+  native_session_pinning: z.boolean().default(false),
   circuit_breaker_enabled: z.boolean().nullable().optional().transform((val) => val ?? true).default(true),
   circuit_breaker_backoff_steps: z.array(z.number().positive()).nullable().optional().transform((val) => val ?? [60, 300, 1800, 7200]).default([60, 300, 1800, 7200]),
   custom_mapping: z.record(z.string(), z.string()).nullable().optional().transform((val) => val ?? {}).default({}),

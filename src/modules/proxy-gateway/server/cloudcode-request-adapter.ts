@@ -1,6 +1,7 @@
 import * as zlib from 'node:zlib';
 import * as crypto from 'node:crypto';
 import type { IncomingHttpHeaders } from 'node:http';
+import { copyEndToEndHeaders, sanitizeNativeRequestHeaders } from './native-upstream-headers';
 
 const REPLAY_SAFE_POST_ACTIONS = new Set([
   ':streamGenerateContent', ':generateContent', ':predict', ':streamRawPredict', ':countTokens', ':loadCodeAssist',
@@ -192,23 +193,7 @@ export function composeAttemptRequest(options: ComposeAttemptOptions): {
 
   // Native CONNECT is credential substitution, never an API translation. In particular,
   // do not decode/re-encode compressed bodies or repair account-specific projects/models.
-  const upstreamHeaders: Record<string, string | string[]> = {};
-  const hopByHop = new Set([
-    'connection', 'proxy-connection', 'proxy-authorization', 'proxy-authenticate',
-    'transfer-encoding', 'te', 'trailer', 'keep-alive', 'upgrade',
-  ]);
-  for (const [key, value] of Object.entries(reqHeaders)) {
-    if (key.toLowerCase() !== 'connection') continue;
-    for (const field of Array.isArray(value) ? value : [value || '']) {
-      for (const name of field.split(',')) hopByHop.add(name.trim().toLowerCase());
-    }
-  }
-  for (const [key, value] of Object.entries(reqHeaders)) {
-    const lower = key.toLowerCase();
-    if (!key.startsWith(':') && !hopByHop.has(lower) && value !== undefined) {
-      upstreamHeaders[lower] = Array.isArray(value) ? [...value] : String(value);
-    }
-  }
+  const upstreamHeaders = copyEndToEndHeaders(reqHeaders);
   // HTTP/2 authority is represented by Host on the upstream HTTP/1.1 connection.
   upstreamHeaders['host'] = reqHeaders[':authority'] || reqHeaders['host'] || targetHost;
   if (rawBody.length > 0 || ['POST', 'PUT', 'PATCH'].includes(method.toUpperCase())) {
@@ -218,6 +203,7 @@ export function composeAttemptRequest(options: ComposeAttemptOptions): {
     delete upstreamHeaders['x-goog-api-key'];
     upstreamHeaders['authorization'] = `Bearer ${accessToken}`;
   }
+  sanitizeNativeRequestHeaders(upstreamHeaders);
   return { urlPath, headers: upstreamHeaders, payloadToSend: rawBody };
 }
 

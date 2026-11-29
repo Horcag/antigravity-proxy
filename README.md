@@ -42,13 +42,30 @@ API-compatible HTTP handlers. TLS is terminated and re-established by the gatewa
 Native request bodies retain their original bytes, including compression, model,
 project, session metadata, signatures and unknown fields. Origin paths and queries
 are preserved. End-to-end header values, including `x-goog-session-id` and
-`x-goog-user-project`, survive retries. Changes are limited to credentials and the
+`x-goog-user-project`, survive retries. Local routing headers, console credentials and
+configured proxy keys are filtered before upstream transmission. Other changes are limited to credentials and the
 HTTP transport fields needed for forwarding, including authority/Host representation,
 Content-Length and hop-by-hop header removal.
 
 Account rotation does not change the requested model or repair the project context.
 If another credential is not entitled to that original context, the gateway returns
 the upstream failure instead of silently rewriting the request.
+
+For private IDE or CLI conversations, set `proxy.native_session_pinning` to `true`
+in the server configuration, or send `{"native_session_pinning":true}` to the
+authenticated `PATCH /admin/console/settings` endpoint. The default is `false`.
+This service-wide setting affects native pool-routed requests. Native login and
+other control-plane calls keep their original credentials. HTTP compatibility API
+routes have their own selection policy.
+
+With pinning enabled, a stable, explicit session ID is required. Before the
+first upstream send, the proxy records the account for that ID in its local
+accounts database. Later calls with the same ID must use that account and
+identity, including after a service restart. Missing IDs, unavailable accounts
+and conflicting concurrent selections fail locally. A failed upstream attempt
+ends the request and retains the pin. Use a new conversation ID to start a new
+binding. The guarantee starts when pinning is enabled and depends on retaining
+the account database and the same session ID.
 
 ## Antigravity IDE / Language Server (WSL mode)
 

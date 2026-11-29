@@ -11,7 +11,8 @@ import { logger } from '../../../shared/logging/logger';
 import { getServerConfig } from '../../../server/server-config';
 import { observeNativeModel } from '../../../shared/request-observation';
 import { forwardNativeControlPlane, isNativeControlPlaneRequest } from './native-control-plane';
-import { AccountLeaseService } from './account-lease.service';
+import { AccountLeaseService, type AttemptLease } from './account-lease.service';
+import { CloudAccountRepo } from '../../cloud-account/persistence/cloudHandler';
 import { CloudAccount } from '../../cloud-account/types';
 import { RateLimitReason } from './rate-limit-tracker';
 import { parseTargetAuthority } from './cert/ca-manager';
@@ -240,11 +241,20 @@ export class CloudCodeFailoverGateway {
       headers: http.IncomingHttpHeaders;
       bufferedBody?: Buffer;
     } | null = null;
-    const sessionKey = observeSessionKey(this.extractSessionKey(req, parsedBody));
+    const sessionKey = observeSessionKey(extractSessionKey(req, parsedBody));
+    const strict = getServerConfig()?.native_session_pinning === true;
+    if (strict && (!isVerifiedSessionKey(sessionKey) || sessionKey === 'session:')) {
+      writeDownstream('bad_gateway', 400, { 'content-type': 'application/json' },
+        JSON.stringify({ error: { code: 400, message: 'Native session pinning requires an explicit session ID' } }));
+      return;
+    }
+    const requiredAccountId = strict && sessionKey
+      ? CloudAccountRepo.nativeSessionAccount(sessionKey) ?? this.accountLeaseService?.getSessionBinding?.(sessionKey)?.accountId
+      : undefined;
     const requestId = crypto.randomUUID(); const attemptedAccountIds = new Set<string>();
     const anyLeaseService = this.accountLeaseService as any;
     const totalPoolAccounts = typeof anyLeaseService?.getAccountCount === 'function' ? anyLeaseService.getAccountCount() : (typeof anyLeaseService?.getUsableAccountCount === 'function' ? anyLeaseService.getUsableAccountCount() : (anyLeaseService?.getQuotaDiagnostics?.()?.accounts?.length ?? 5));
-    const poolCapacity = Math.max(totalPoolAccounts || 0, 5); const maxAttempts = poolCapacity * 2 + 2; let transientRetriesUsed = 0;
+    const maxAttempts = strict ? 1 : Math.max(totalPoolAccounts || 0, 5) * 2 + 2; let transientRetriesUsed = 0;
     let migrationAuthorization: MigrationAuthorization | undefined;
     const issueMigrationAuthorization = (reason: MigrationAuthorizationReason, expectedGen?: number, expectedInc?: number): void => {
       const binding = this.accountLeaseService?.getSessionBinding?.(sessionKey);
@@ -254,16 +264,8 @@ export class CloudCodeFailoverGateway {
       }
       migrationAuthorization = createMigrationAuthorization(reason, sessionKey, binding, requestId) ?? undefined;
     };
-    migrationAuthorization = this.accountLeaseService?.authorizeBoundSessionMigration?.(sessionKey, requestedModel, requestId, true);
-    let activeLease: {
-      account: CloudAccount;
-      sessionKey?: string;
-      generation: number;
-      tableIncarnation?: number;
-      releaseReservation: () => void;
-      completeAffinityPlacement?: (outcome: 'aborted' | 'committed') => void;
-      affinityAbortSignal?: AbortSignal;
-    } | null = null;
+    if (!strict) migrationAuthorization = this.accountLeaseService?.authorizeBoundSessionMigration?.(sessionKey, requestedModel, requestId, true);
+    let activeLease: Pick<AttemptLease, 'account' | 'sessionKey' | 'generation' | 'releaseReservation' | 'completeAffinityPlacement' | 'affinityAbortSignal'> & { tableIncarnation?: number } | null = null;
     let migrationCapability: MigrationCapability | null = null;
     let attemptGeneration = 1;
     let attemptTableIncarnation: number | undefined;
@@ -309,7 +311,7 @@ export class CloudCodeFailoverGateway {
           if (typeof this.accountLeaseService.acquireAttemptLease === 'function') {
             activeLease = await this.accountLeaseService.acquireAttemptLease({
               model: requestedModel, excludeAccountIds: Array.from(attemptedAccountIds), sessionKey, allowUnadvertisedModelFallback: true,
-              deferSessionBinding: true, migrationAuthorization, signal: requestAbortController.signal, requestId, affinityOwnerTimeoutMs,
+              requiredAccountId, deferSessionBinding: true, migrationAuthorization, signal: requestAbortController.signal, requestId, affinityOwnerTimeoutMs,
             });
             if (!activeLease && migrationAuthorization) {
               migrationAuthorization = undefined;
@@ -318,7 +320,7 @@ export class CloudCodeFailoverGateway {
                 deferSessionBinding: true, migrationAuthorization: undefined, signal: requestAbortController.signal, requestId, affinityOwnerTimeoutMs,
               });
             }
-            if (!activeLease && sessionKey) {
+            if (!activeLease && sessionKey && !strict) {
               activeLease = await this.accountLeaseService.acquireAttemptLease({
                 model: requestedModel, excludeAccountIds: Array.from(attemptedAccountIds), allowUnadvertisedModelFallback: true,
                 signal: requestAbortController.signal, requestId,
@@ -326,6 +328,7 @@ export class CloudCodeFailoverGateway {
             }
           } else {
             const acc = await this.accountLeaseService.getNextToken({
+              requiredAccountId,
               model: requestedModel, excludeAccountIds: Array.from(attemptedAccountIds), sessionKey, deferSessionBinding: true, allowUnadvertisedModelFallback: true,
             });
             if (acc) {
@@ -350,6 +353,13 @@ export class CloudCodeFailoverGateway {
       try {
         currentAttemptAccount = activeLease?.account ?? null; activeReleaseReservation = activeLease?.releaseReservation;
         activeCompleteAffinityPlacement = activeLease?.completeAffinityPlacement;
+        if (strict && (!currentAttemptAccount || (requiredAccountId && currentAttemptAccount.id !== requiredAccountId) ||
+          !CloudAccountRepo.claimNativeSession(sessionKey!, currentAttemptAccount))) {
+          releaseActiveLease();
+          writeDownstream('unavailable', 503, { 'content-type': 'application/json' },
+            JSON.stringify({ error: { code: 503, message: 'Pinned native session account is unavailable' } }));
+          return;
+        }
         if (activeLease?.affinityAbortSignal?.aborted) { abortExpiredAffinityOwner(); return; }
         if (!leaseRetainedForSameAccount) {
           activeLease?.affinityAbortSignal?.addEventListener('abort', abortExpiredAffinityOwner, { once: true });
@@ -971,27 +981,13 @@ export class CloudCodeFailoverGateway {
         if (err instanceof GatewayReceiptTransferError) throw err;
         if (upstreamResponseSelected && !responseCommitted) throw new GatewayReceiptTransferError(receiptOwner, err);
         if (responseCommitted) { destroyActiveUpstream(); rejectAndTerminateDownstream(err); return; }
-        if (!currentUpstreamReq) {
-          logger.warn('[CloudCodeGateway] Preparation error before upstream dispatch: preparation_failed');
+        if (!currentUpstreamReq || !isReplaySafe) {
+          if (!currentUpstreamReq) logger.warn('[CloudCodeGateway] Preparation error before upstream dispatch: preparation_failed');
+          const message = currentUpstreamReq
+            ? 'Failover gateway network error on non-idempotent operation'
+            : 'Gateway preparation error: preparation_failed';
           writeDownstream('bad_gateway', 502, { 'content-type': 'application/json' },
-            JSON.stringify({
-              error: {
-                code: 502,
-                message: 'Gateway preparation error: preparation_failed',
-                status: 'INTERNAL',
-              },
-            }));
-          return;
-        }
-        if (!isReplaySafe) {
-          writeDownstream('bad_gateway', 502, { 'content-type': 'application/json' },
-            JSON.stringify({
-              error: {
-                code: 502,
-                message: 'Failover gateway network error on non-idempotent operation',
-                status: 'UNAVAILABLE',
-              },
-            }));
+            JSON.stringify({ error: { code: 502, message, status: currentUpstreamReq ? 'UNAVAILABLE' : 'INTERNAL' } }));
           return;
         }
         logger.warn(
@@ -1506,12 +1502,6 @@ export class CloudCodeFailoverGateway {
       }
       upstreamReq.end();
     });
-  }
-  private extractSessionKey(
-    req: http.IncomingMessage | http2.Http2ServerRequest,
-    parsedBody: Record<string, unknown> | null,
-  ): string | undefined {
-    return extractSessionKey(req, parsedBody);
   }
   public createRelayCompletionPromise(
     req: http.IncomingMessage | http2.Http2ServerRequest,

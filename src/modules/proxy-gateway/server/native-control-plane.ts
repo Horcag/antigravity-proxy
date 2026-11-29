@@ -5,6 +5,7 @@ import { Transform } from 'node:stream';
 import { getServerConfig } from '../../../server/server-config';
 import { parseTargetAuthority } from './cert/ca-manager';
 import { composeAttemptRequest } from './cloudcode-request-adapter';
+import { copyEndToEndHeaders } from './native-upstream-headers';
 import { tryBufferAndProjectQuotaResponse, type PoolQuotaProjectionSnapshot } from './cloudcode-quota-projection';
 
 import { isNativeControlPlaneRequest } from '../../../shared/native-operations';
@@ -92,9 +93,7 @@ export async function forwardNativeControlPlane(
       upstream = https.request({ hostname: targetHost, port: 443, path: urlPath, method: req.method || 'POST', headers }, (incoming) => {
         if (settled) { incoming.destroy(); return; }
         response = incoming;
-        const responseHeaders = composeAttemptRequest({
-          rawBody: Buffer.alloc(0), reqHeaders: incoming.headers, targetHost, method: 'GET', urlPath,
-        }).headers;
+        const responseHeaders = copyEndToEndHeaders(incoming.headers);
         delete responseHeaders.host;
         const statusCode = incoming.statusCode ?? 502;
         const downstream = res as http.ServerResponse;

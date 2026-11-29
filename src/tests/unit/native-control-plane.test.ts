@@ -44,7 +44,13 @@ async function setup(status = 200, hang = false, quota?: {
     calls.push({ headers: req.headers, body: Buffer.concat(chunks), url: req.url });
     reportReceived();
     if (!hang) {
-      res.writeHead(status, { 'content-type': 'application/json', 'x-upstream-result': 'original' });
+      res.writeHead(status, {
+        'content-type': 'application/json',
+        'x-upstream-result': 'original',
+        'x-ag-proxy-session-id': 'upstream-header',
+        'x-api-key': 'fake-main-key',
+        'set-cookie': ['provider=value; Path=/', 'ag_console=fake-response-cookie; Path=/'],
+      });
       const quotaPayload = quota?.responses[req.url ?? ''];
       if (quotaPayload) {
         res.end(JSON.stringify(quotaPayload));
@@ -66,11 +72,12 @@ async function setup(status = 200, hang = false, quota?: {
   return { calls, transport, leases, port, received, upstreamClosed };
 }
 
-function request(port: number, url = '/v1internal:loadCodeAssist', body = Buffer.from('{"project":"caller-project"}'), host = 'daily-cloudcode-pa.googleapis.com') {
+function request(port: number, url = '/v1internal:loadCodeAssist', body = Buffer.from('{"project":"caller-project"}'), host = 'daily-cloudcode-pa.googleapis.com', headers?: http.OutgoingHttpHeaders) {
   return new Promise<{ status: number; headers: http.IncomingHttpHeaders; body: string }>((resolve, reject) => {
     const req = http.request({ hostname: '127.0.0.1', port, path: url, method: 'POST', headers: {
       host, authorization: 'Bearer original-user-token', 'x-goog-user-project': 'caller-project',
       'content-type': 'application/json', 'content-length': body.length,
+      ...headers,
     } }, (res) => {
       let text = '';
       res.on('data', (chunk) => { text += chunk; });
@@ -104,6 +111,44 @@ describe('native control-plane separation', () => {
     expect(calls[0].body.equals(body)).toBe(true);
     expect(leases.getNextToken).not.toHaveBeenCalled();
     expect(getRequestHistory().items[0]).toMatchObject({ request_kind: 'service', authorization_source: 'client', requested_model: null, account_id: null });
+  });
+
+  it('filters local request credentials through the control transport and relays upstream response headers', async () => {
+    setServerConfig(ProxyConfigSchema.parse({
+      api_key: 'fake-main-key',
+      admin_api_key: 'fake-admin-key',
+      projects: [{ id: 'disabled', name: 'Disabled', api_key: 'fake-disabled-key', enabled: false }],
+    }));
+    const { calls, leases, port } = await setup();
+    const response = await request(port, undefined, undefined, undefined, {
+      'x-api-key': ['fake-main-key', 'fake-admin-key'],
+      'x-goog-api-key': 'fake-provider-key',
+      'x-ag-proxy-session-id': 'local-session',
+      'x-csrf-token': 'fake-csrf',
+      cookie: ['provider=value', 'ag_console=fake-console'],
+    });
+    expect(response.status).toBe(200);
+    expect(calls[0].headers).toMatchObject({
+      authorization: 'Bearer original-user-token', 'x-goog-api-key': 'fake-provider-key', cookie: 'provider=value',
+    });
+    for (const name of ['x-api-key', 'x-ag-proxy-session-id', 'x-csrf-token']) {
+      expect(calls[0].headers[name]).toBeUndefined();
+    }
+    expect(response.headers).toMatchObject({
+      'x-ag-proxy-session-id': 'upstream-header',
+      'x-api-key': 'fake-main-key',
+      'set-cookie': ['provider=value; Path=/', 'ag_console=fake-response-cookie; Path=/'],
+    });
+
+    const localBearer = await request(port, undefined, undefined, undefined, {
+      authorization: 'bEaReR fake-disabled-key',
+      cookie: 'ag_console=fake-console',
+    });
+    expect(localBearer.status).toBe(200);
+    expect(calls).toHaveLength(2);
+    expect(calls[1].headers.authorization).toBeUndefined();
+    expect(calls[1].headers.cookie).toBeUndefined();
+    expect(leases.getNextToken).not.toHaveBeenCalled();
   });
 
   it('reports the routed pool to native quota and model requests using the original control credentials', async () => {

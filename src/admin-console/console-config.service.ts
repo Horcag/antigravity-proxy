@@ -9,6 +9,7 @@ import { getServerConfig, setServerConfig } from '@/server/server-config';
 
 const mapping = z.record(z.string().trim().min(1).max(200), z.string().trim().min(1).max(200));
 const settings = z.object({
+  native_session_pinning: z.boolean().optional(),
   scheduling_mode: z.enum(['cache-first', 'balance', 'performance-first']).optional(),
   max_wait_seconds: z.number().min(0).max(300).optional(),
   max_concurrency_per_account: z.number().int().min(1).max(128).optional(),
@@ -27,7 +28,7 @@ export class ConsoleConfigService {
   current(): ProxyConfig { return getServerConfig() ?? ConfigManager.loadConfig().proxy; }
   getSettings() {
     const c = this.current();
-    return { scheduling_mode: c.scheduling_mode, max_wait_seconds: c.max_wait_seconds,
+    return { native_session_pinning: c.native_session_pinning, scheduling_mode: c.scheduling_mode, max_wait_seconds: c.max_wait_seconds,
       max_concurrency_per_account: c.max_concurrency_per_account, request_timeout: c.request_timeout,
       custom_mapping: c.custom_mapping, anthropic_mapping: c.anthropic_mapping };
   }

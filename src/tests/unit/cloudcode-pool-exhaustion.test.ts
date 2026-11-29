@@ -43,6 +43,20 @@ function response() {
 }
 
 describe('managed pool exhaustion at the native gateway boundary', () => {
+  it('restricts selection to the required account even when a different one is eligible', async () => {
+    const service = serviceWithAccounts();
+    const hydrate = vi.spyOn(service as any, 'finalizeSelectedToken').mockImplementation(async id => ({
+      id, token: { access_token: 'test' },
+    }));
+    const lease = await service.acquireAttemptLease({ model: physicalModel, requiredAccountId: 'second' });
+    expect(lease?.account.id).toBe('second');
+    lease?.releaseReservation();
+    const missing = await service.acquireAttemptLease({
+      model: physicalModel, requiredAccountId: 'second', excludeAccountIds: ['second'],
+    });
+    expect(missing).toBeNull();
+    expect(hydrate).toHaveBeenCalledTimes(1);
+  });
   afterEach(() => { proxyModelAvailabilityStore.clearAccount('first'); proxyModelAvailabilityStore.clearAccount('second'); vi.restoreAllMocks(); vi.useRealTimers(); });
 
   it('reports physical-model lockouts for public presets despite a positive quota catalog', () => {

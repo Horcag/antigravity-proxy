@@ -78,14 +78,14 @@ describe('console session and real temporary store management', () => {
   it('persists supported settings and project keys while preserving existing ports and credentials', async () => {
     const auth = await login();
     expect((await fastify.inject({ method: 'PATCH', url: '/admin/console/settings', headers: auth, payload: { port: 9999 } })).statusCode).toBe(400);
-    expect((await fastify.inject({ method: 'PATCH', url: '/admin/console/settings', headers: auth, payload: { scheduling_mode: 'balance', request_timeout: 180 } })).statusCode).toBe(200);
+    expect((await fastify.inject({ method: 'PATCH', url: '/admin/console/settings', headers: auth, payload: { scheduling_mode: 'balance', request_timeout: 180, native_session_pinning: true } })).json()).toMatchObject({ native_session_pinning: true });
     const created = await fastify.inject({ method: 'POST', url: '/admin/console/projects', headers: auth, payload: { name: 'New' } });
     expect(created.statusCode).toBe(201);
     const project = created.json(); expect(project.api_key).toMatch(/^agp_/);
     const listed = await fastify.inject({ url: '/admin/console/projects', headers: auth });
     expect(listed.body).not.toContain(project.api_key); expect(listed.body).not.toContain('existing-project-key');
     const saved = ConfigManager.loadConfig().proxy;
-    expect(saved).toMatchObject({ port: 8317, compatibility_ports: [8045], api_key: 'inference-fixture', scheduling_mode: 'balance', request_timeout: 180 });
+    expect(saved).toMatchObject({ port: 8317, compatibility_ports: [8045], api_key: 'inference-fixture', scheduling_mode: 'balance', request_timeout: 180, native_session_pinning: true });
     expect(saved.projects?.find((p) => p.id === 'existing')?.api_key).toBe('existing-project-key');
     const rotated = await fastify.inject({ method: 'POST', url: `/admin/console/projects/${project.id}/rotate`, headers: auth });
     expect(rotated.json().api_key).not.toBe(project.api_key);
