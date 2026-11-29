@@ -60,7 +60,7 @@ export function installDashboardHooks(server: FastifyInstance): void {
     const context = createRequestObservation();
     const started = performance.now();
     const project = resolveApiProject(getServerConfig(), extractApiKeyToken(request.headers));
-    const sseTap = attachHttpSseUsageTap(reply, context);
+    const sseTap = attachHttpSseUsageTap(reply, context, started);
     contexts.set(request, { started, context, project, sseTap });
     reply.raw.once('finish', () => {
       if (sseTap.isSse()) record(request, sseTap.statusCode() ?? reply.raw.statusCode ?? reply.statusCode);
@@ -102,6 +102,7 @@ export function installDashboardHooks(server: FastifyInstance): void {
     if (route === 'other') return;
     const model = body.model ?? request.url.split('?')[0].match(/\/models\/([^/:]+):/)?.[1];
     requestJournal.record({ ...context, protocol: 'http', route: request.url, model,
+      ...(sseTap.isSse() && route === '/v1/chat/completions' ? { ttft_ms: sseTap.firstTextMs() } : {}),
       project_id: project?.id, project_name: project?.name, status, duration_ms: performance.now() - started });
   };
   server.addHook('onResponse', async (request, reply) => { record(request, reply.statusCode); });
