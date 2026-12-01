@@ -165,7 +165,9 @@ export async function bootstrapNestServer(config: ProxyConfig): Promise<NestServ
     }
     connectIngress = new ConnectIngressService(accountLeaseService);
     connectIngress.attach(rawHttpServer);
-    compatibilityListeners = await openCompatibilityListeners(rawHttpServer, config.compatibility_ports ?? []);
+    compatibilityListeners = config.http_api_enabled
+      ? await openCompatibilityListeners(rawHttpServer, config.compatibility_ports ?? [])
+      : [];
     admission.start();
 
     logger.info(`NestJS Proxy Server running on http://${host}:${port}`);

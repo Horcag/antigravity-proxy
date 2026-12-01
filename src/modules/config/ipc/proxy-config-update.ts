@@ -4,9 +4,18 @@ function fileProxy(config: Record<string, unknown>): Record<string, unknown> {
   return config.proxy !== null && typeof config.proxy === 'object' && !Array.isArray(config.proxy)
     ? config.proxy as Record<string, unknown> : {};
 }
+function parseEnvBoolean(value: string | undefined): boolean | undefined {
+  if (value === undefined) return undefined;
+  const normalized = value.trim().toLowerCase();
+  if (normalized === 'true' || normalized === '1') return true;
+  if (normalized === 'false' || normalized === '0') return false;
+  return undefined;
+}
+
 /** Environment overrides affect effective configuration, without becoming persisted edits. */
 export function effectiveProxyConfig(config: Record<string, unknown>): ProxyConfig {
   const proxy = fileProxy(config);
+  const envHttpApiEnabled = parseEnvBoolean(process.env.AG_PROXY_HTTP_API_ENABLED);
   return ProxyConfigSchema.parse({
     ...DEFAULT_PROXY_CONFIG,
     ...proxy,
@@ -14,6 +23,7 @@ export function effectiveProxyConfig(config: Record<string, unknown>): ProxyConf
     port: process.env.AG_PROXY_PORT ? Number(process.env.AG_PROXY_PORT) : proxy.port,
     api_key: process.env.AG_PROXY_API_KEY ?? proxy.api_key,
     admin_api_key: process.env.AG_PROXY_ADMIN_API_KEY ?? proxy.admin_api_key,
+    ...(envHttpApiEnabled !== undefined ? { http_api_enabled: envHttpApiEnabled } : {}),
   });
 }
 export function transformProxyConfig(config: Record<string, unknown>, update: (current: ProxyConfig) => Partial<ProxyConfig>): Record<string, unknown> {

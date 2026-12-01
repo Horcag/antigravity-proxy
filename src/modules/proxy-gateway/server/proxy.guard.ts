@@ -1,6 +1,7 @@
 import {
   CanActivate,
   ExecutionContext,
+  ForbiddenException,
   Injectable,
   Logger,
   UnauthorizedException,
@@ -21,6 +22,10 @@ export class ProxyGuard implements CanActivate {
     const request = context.switchToHttp().getRequest();
 
     const config = getServerConfig();
+    if (!config?.http_api_enabled) {
+      this.logger.warn(`Rejected disabled HTTP API request from ${request.ip}`);
+      throw new ForbiddenException('HTTP API access is disabled');
+    }
 
     const headers = request.headers as RequestHeaders;
     const clientToken = extractApiKeyToken(headers);

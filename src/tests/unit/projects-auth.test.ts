@@ -2,7 +2,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type { ExecutionContext } from '@nestjs/common';
-import { Logger, UnauthorizedException } from '@nestjs/common';
+import { ForbiddenException, Logger, UnauthorizedException } from '@nestjs/common';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ConfigManager } from '../../modules/config/ipc/manager';
 import { ProxyConfigSchema } from '../../modules/config/types';
@@ -77,7 +77,7 @@ describe('project API key configuration', () => {
 });
 
 describe('project API key authentication', () => {
-  const config = ProxyConfigSchema.parse({ api_key: 'legacy-secret', admin_api_key: 'admin-secret', projects });
+  const config = ProxyConfigSchema.parse({ api_key: 'legacy-secret', admin_api_key: 'admin-secret', http_api_enabled: true, projects });
 
   it('resolves enabled project identity without exposing its key or model mapping', () => {
     expect(resolveApiProject(config, 'editor-secret')).toEqual({ id: 'editor', name: 'Editor' });
@@ -112,15 +112,24 @@ describe('project API key authentication', () => {
   it('closes open mode for project-only configurations including disabled projects', () => {
     vi.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
     for (const projectList of [projects, [projects[1]!]]) {
-      const projectOnly = ProxyConfigSchema.parse({ projects: projectList });
+      const projectOnly = ProxyConfigSchema.parse({ http_api_enabled: true, projects: projectList });
       expect(isProxyApiKeyConfigured(projectOnly)).toBe(true);
       setServerConfig(projectOnly);
       for (const token of [undefined, 'paused-secret', 'unknown']) {
         expect(() => new ProxyGuard().canActivate(context(token ? { 'x-api-key': token } : {}))).toThrow(UnauthorizedException);
       }
     }
-    setServerConfig(ProxyConfigSchema.parse({}));
+    setServerConfig(ProxyConfigSchema.parse({ http_api_enabled: true }));
     expect(isProxyApiKeyConfigured(ProxyConfigSchema.parse({}))).toBe(false);
     expect(new ProxyGuard().canActivate(context())).toBe(true);
+  });
+
+  it('rejects HTTP API access by default when http_api_enabled is false even with valid keys', () => {
+    vi.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
+    const disabledConfig = ProxyConfigSchema.parse({ api_key: 'legacy-secret', projects });
+    expect(disabledConfig.http_api_enabled).toBe(false);
+    setServerConfig(disabledConfig);
+    expect(() => new ProxyGuard().canActivate(context({ authorization: 'Bearer legacy-secret' }))).toThrow(ForbiddenException);
+    expect(() => new ProxyGuard().canActivate(context({ 'x-api-key': 'editor-secret' }))).toThrow(ForbiddenException);
   });
 });
