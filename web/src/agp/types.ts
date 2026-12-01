@@ -48,6 +48,9 @@ export interface Project {
   api_key?: string;
 }
 export interface Settings {
+  native_session_pinning?: boolean;
+  native_align_project_context?: boolean;
+  http_api_enabled?: boolean;
   scheduling_mode: string;
   max_wait_seconds: number;
   max_concurrency_per_account: number;

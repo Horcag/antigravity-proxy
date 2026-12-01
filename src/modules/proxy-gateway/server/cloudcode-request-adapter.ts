@@ -20,6 +20,8 @@ export interface ComposeAttemptOptions {
   method: string;
   urlPath: string;
   accessToken?: string;
+  alignProjectContext?: boolean;
+  accountProjectId?: string;
 }
 
 export function isReplaySafeOperation(
@@ -177,6 +179,57 @@ export function rewriteJsonPayloadLossless(
   return serialized;
 }
 
+function recompressPayload(utfBuf: Buffer, contentEncoding: string): Buffer {
+  if (contentEncoding.includes('gzip')) return zlib.gzipSync(utfBuf);
+  if (contentEncoding.includes('deflate')) return zlib.deflateSync(utfBuf);
+  if (contentEncoding.includes('br')) return zlib.brotliCompressSync(utfBuf);
+  return utfBuf;
+}
+
+function alignNativeJsonProject(
+  rawBody: Buffer,
+  reqHeaders: IncomingHttpHeaders | Record<string, string | string[] | undefined>,
+  urlPath: string,
+  projectId: string,
+): Buffer {
+  if (rawBody.length === 0) return rawBody;
+  const contentType = String(reqHeaders['content-type'] || '').toLowerCase();
+  const isJson = contentType.includes('application/json') || (!contentType && (urlPath.includes(':') || urlPath.includes('/models/')));
+  if (!isJson) return rawBody;
+  const enc = (Array.isArray(reqHeaders['content-encoding']) ? reqHeaders['content-encoding'][0] : reqHeaders['content-encoding'] || '').toLowerCase();
+  const decomp = decompressBody(rawBody, enc);
+  if (decomp.error || !decomp.text) return rawBody;
+  try {
+    const parsed = JSON.parse(decomp.text) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== 'object') return rawBody;
+    const reqObj = parsed.request && typeof parsed.request === 'object' ? parsed.request as Record<string, unknown> : undefined;
+    const needsRoot = 'project' in parsed && parsed.project !== projectId;
+    const needsNested = Boolean(reqObj && 'project' in reqObj && reqObj.project !== projectId);
+    if (!needsRoot && !needsNested) return rawBody;
+    const rewritten = rewriteJsonPayloadLossless(decomp.text, { routingProject: projectId });
+    return recompressPayload(Buffer.from(rewritten, 'utf-8'), enc);
+  } catch {
+    return rawBody;
+  }
+}
+
+export function waitFailoverMigrationDelay(
+  remainingTimeMs: number,
+  signal?: AbortSignal,
+  overrideDelayMs?: number,
+): Promise<void> {
+  const isTest = process.env.NODE_ENV === 'test' || process.env.VITEST === 'true';
+  const rawDelay = overrideDelayMs !== undefined ? overrideDelayMs : (isTest ? 0 : crypto.randomInt(250, 751));
+  const boundedMs = Math.min(Math.max(0, rawDelay), Math.max(0, remainingTimeMs - 1000));
+  if (boundedMs <= 0 || signal?.aborted) return Promise.resolve();
+  return new Promise<void>((resolve) => {
+    const onAbort = () => { clearTimeout(timer); resolve(); };
+    const timer = setTimeout(() => { signal?.removeEventListener('abort', onAbort); resolve(); }, boundedMs);
+    timer.unref?.();
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
 export function composeAttemptRequest(options: ComposeAttemptOptions): {
   urlPath: string;
   headers: Record<string, string | string[]>;
@@ -189,22 +242,29 @@ export function composeAttemptRequest(options: ComposeAttemptOptions): {
     method,
     urlPath,
     accessToken,
+    alignProjectContext,
+    accountProjectId,
   } = options;
 
-  // Native CONNECT is credential substitution, never an API translation. In particular,
-  // do not decode/re-encode compressed bodies or repair account-specific projects/models.
+  // Native CONNECT defaults to credential substitution only; opt-in project alignment
+  // updates x-goog-user-project and JSON project fields only when they differ.
+  const normalizedProjectId = alignProjectContext ? accountProjectId?.trim() || undefined : undefined;
+  const payloadToSend = normalizedProjectId ? alignNativeJsonProject(rawBody, reqHeaders, urlPath, normalizedProjectId) : rawBody;
   const upstreamHeaders = copyEndToEndHeaders(reqHeaders);
   // HTTP/2 authority is represented by Host on the upstream HTTP/1.1 connection.
   upstreamHeaders['host'] = reqHeaders[':authority'] || reqHeaders['host'] || targetHost;
-  if (rawBody.length > 0 || ['POST', 'PUT', 'PATCH'].includes(method.toUpperCase())) {
-    upstreamHeaders['content-length'] = String(rawBody.length);
+  if (payloadToSend.length > 0 || ['POST', 'PUT', 'PATCH'].includes(method.toUpperCase())) {
+    upstreamHeaders['content-length'] = String(payloadToSend.length);
   }
   if (accessToken) {
     delete upstreamHeaders['x-goog-api-key'];
     upstreamHeaders['authorization'] = `Bearer ${accessToken}`;
   }
+  if (normalizedProjectId && upstreamHeaders['x-goog-user-project'] !== undefined) {
+    upstreamHeaders['x-goog-user-project'] = normalizedProjectId;
+  }
   sanitizeNativeRequestHeaders(upstreamHeaders);
-  return { urlPath, headers: upstreamHeaders, payloadToSend: rawBody };
+  return { urlPath, headers: upstreamHeaders, payloadToSend };
 }
 
 export function extractCanonicalUserTurnText(turn: unknown): string | null {

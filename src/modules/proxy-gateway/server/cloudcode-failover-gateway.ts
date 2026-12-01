@@ -19,7 +19,7 @@ import { parseTargetAuthority } from './cert/ca-manager';
 import { type MigrationCapability, isVerifiedSessionKey, isHintSessionKey } from './account-lease-selection-policy';
 import { AnonymousTransportReceiptOwner } from './anonymous-transport-receipt';
 import { authorizesMigration, createMigrationAuthorization, safeAffinityCommitRejectionReason, type MigrationAuthorization, type MigrationAuthorizationReason } from './cache-affinity-coordinator';
-import { extractModelName, extractSessionKey, isReplaySafeOperation, composeAttemptRequest, preflightValidateJsonRequest } from './cloudcode-request-adapter';
+import { extractModelName, extractSessionKey, isReplaySafeOperation, composeAttemptRequest, preflightValidateJsonRequest, waitFailoverMigrationDelay } from './cloudcode-request-adapter';
 import { classifyUpstreamFailure, safeDecodeGrpcMessage, type FailureEvidence } from './upstream-failure';
 import { evaluateRetryDecision } from './upstream-retry-decision'; import { observeClientUserAgent } from './request-user-agent';
 import { logUpstreamFailure, sanitizeLogString } from './cloudcode-diagnostics';
@@ -413,7 +413,7 @@ export class CloudCodeFailoverGateway {
         const attemptStartedAt = performance.now();
         const { urlPath: attemptUrlPath, headers: upstreamHeaders, payloadToSend } = composeAttemptRequest({
           rawBody, reqHeaders: req.headers, targetHost, method, urlPath,
-          accessToken: account?.token?.access_token,
+          accessToken: account?.token?.access_token, alignProjectContext: getServerConfig()?.native_align_project_context === true, accountProjectId: account?.token?.project_id,
         });
         logger.debug(
           `[CloudCodeGateway] Attempt ${attempt} model=${sanitizeLogString(effectiveModel) || 'default'} operation=upstream_attempt`,
@@ -490,7 +490,7 @@ export class CloudCodeFailoverGateway {
             }
             releaseActiveLease();
             issueMigrationAuthorization(decision.action.reason, attemptGeneration, attemptTableIncarnation);
-            return 'continue';
+            await waitFailoverMigrationDelay(deadlineAt - Date.now(), requestAbortController.signal); return 'continue';
           }
 
           // Terminal failure

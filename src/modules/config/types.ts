@@ -40,6 +40,7 @@ export const ProxyConfigSchema = z.object({
   max_wait_seconds: z.number().nonnegative().nullable().optional().transform((val) => val ?? 2).default(2),
   preferred_account_id: z.string().nullable().optional().transform((val) => val ?? '').default(''),
   native_session_pinning: z.boolean().default(false),
+  native_align_project_context: z.boolean().default(false),
   http_api_enabled: z.boolean().nullable().optional().transform((val) => val ?? false).default(false),
   circuit_breaker_enabled: z.boolean().nullable().optional().transform((val) => val ?? true).default(true),
   circuit_breaker_backoff_steps: z.array(z.number().positive()).nullable().optional().transform((val) => val ?? [60, 300, 1800, 7200]).default([60, 300, 1800, 7200]),

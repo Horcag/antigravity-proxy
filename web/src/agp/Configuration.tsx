@@ -196,6 +196,28 @@ function SettingsForm({
             onChange={(e) => setDraft({ ...draft, [key]: Number(e.target.value) })}
           />
         ))}
+        {(
+          [
+            [
+              'native_session_pinning',
+              'Жёсткая привязка нативной сессии к одному аккаунту (без переброса при 429)',
+            ],
+            [
+              'native_align_project_context',
+              'Согласовывать project и x-goog-user-project с выбранным аккаунтом',
+            ],
+            ['http_api_enabled', 'Включить HTTP API совместимости (/v1/*, /v1beta/*)'],
+          ] as const
+        ).map(([key, label]) => (
+          <label key={key} className="agp-check">
+            <input
+              type="checkbox"
+              checked={Boolean(draft[key])}
+              onChange={(e) => setDraft({ ...draft, [key]: e.target.checked })}
+            />
+            {label}
+          </label>
+        ))}
         <JsonEditor label="Общие сопоставления моделей" value={custom} onChange={setCustom} />
         <JsonEditor label="Сопоставления Anthropic" value={anthropic} onChange={setAnthropic} />
         <Button type="submit" loading={mutation.busy}>

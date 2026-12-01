@@ -16,6 +16,8 @@ function parseEnvBoolean(value: string | undefined): boolean | undefined {
 export function effectiveProxyConfig(config: Record<string, unknown>): ProxyConfig {
   const proxy = fileProxy(config);
   const envHttpApiEnabled = parseEnvBoolean(process.env.AG_PROXY_HTTP_API_ENABLED);
+  const envNativeSessionPinning = parseEnvBoolean(process.env.AG_PROXY_NATIVE_SESSION_PINNING);
+  const envNativeAlignProject = parseEnvBoolean(process.env.AG_PROXY_NATIVE_ALIGN_PROJECT_CONTEXT);
   return ProxyConfigSchema.parse({
     ...DEFAULT_PROXY_CONFIG,
     ...proxy,
@@ -24,6 +26,8 @@ export function effectiveProxyConfig(config: Record<string, unknown>): ProxyConf
     api_key: process.env.AG_PROXY_API_KEY ?? proxy.api_key,
     admin_api_key: process.env.AG_PROXY_ADMIN_API_KEY ?? proxy.admin_api_key,
     ...(envHttpApiEnabled !== undefined ? { http_api_enabled: envHttpApiEnabled } : {}),
+    ...(envNativeSessionPinning !== undefined ? { native_session_pinning: envNativeSessionPinning } : {}),
+    ...(envNativeAlignProject !== undefined ? { native_align_project_context: envNativeAlignProject } : {}),
   });
 }
 export function transformProxyConfig(config: Record<string, unknown>, update: (current: ProxyConfig) => Partial<ProxyConfig>): Record<string, unknown> {

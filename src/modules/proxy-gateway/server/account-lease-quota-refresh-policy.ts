@@ -1,3 +1,4 @@
+import { randomInt } from 'node:crypto';
 import type { AccountLeaseAccountStore, AccountLeaseUpstream } from './account-lease-adapters';
 import type { CloudQuotaData, CloudQuotaModelInfo } from '@/modules/cloud-account/types';
 import { tryRecordQuotaSnapshot } from '@/observability/request-history';
@@ -37,12 +38,39 @@ interface AccountLeaseQuotaRefreshPolicyOptions {
   getRateLimitTracker: () => RateLimitTracker;
   suspendAccount: (accountId: string) => Promise<void>;
   logger: AccountLeaseQuotaRefreshLogger;
+  backgroundStaggerDelayMs?: () => number;
 }
 
 export { QUOTA_REFRESH_INTERVAL_MS } from './account-lease-quota-policy';
 const QUOTA_REFRESH_FAILURE_COOLDOWN_MS = 60 * 1000;
 const QUOTA_REFRESH_FORCE_COOLDOWN_MS = 60 * 1000;
 const QUOTA_REFRESH_CONCURRENCY = 2;
+
+function defaultBackgroundStaggerDelayMs(): number {
+  if (process.env.NODE_ENV === 'test' || process.env.VITEST === 'true') {
+    return 0;
+  }
+  return randomInt(1000, 3001);
+}
+
+function waitAbortable(ms: number, signal?: AbortSignal): Promise<void> {
+  if (ms <= 0 || signal?.aborted) return Promise.resolve();
+  return new Promise<void>((resolve) => {
+    const onAbort = () => { clearTimeout(timer); resolve(); };
+    const timer = setTimeout(() => { signal?.removeEventListener('abort', onAbort); resolve(); }, ms);
+    timer.unref?.();
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+function shuffleAccountIds(ids: string[]): string[] {
+  const copy = [...ids];
+  for (let i = copy.length - 1; i > 0; i--) {
+    const j = randomInt(i + 1);
+    [copy[i], copy[j]] = [copy[j], copy[i]];
+  }
+  return copy;
+}
 
 function hasReportedRemainingQuota(modelQuota: CloudQuotaModelInfo | undefined): boolean {
   const fraction = modelQuota?.remaining_fraction ?? 0;
@@ -57,6 +85,7 @@ export class AccountLeaseQuotaRefreshPolicy {
   private lastCatalogRefreshMs = 0;
   private generation = 0;
   private snapshotReloadGeneration?: number;
+  private catalogAbortController?: AbortController;
 
   constructor(private readonly options: AccountLeaseQuotaRefreshPolicyOptions) {}
 
@@ -64,6 +93,8 @@ export class AccountLeaseQuotaRefreshPolicy {
     this.generation += 1;
     this.lastCatalogRefreshMs = 0;
     this.forceRefreshCooldownUntil = 0;
+    this.catalogAbortController?.abort();
+    this.catalogAbortController = undefined;
   }
 
   beginSnapshotReload(): number {
@@ -167,21 +198,35 @@ export class AccountLeaseQuotaRefreshPolicy {
     nowMs: number;
     generation: number;
   }): Promise<AccountLeaseQuotaCatalogRefreshResult> {
-    const accountIds = Array.from(this.options.getTokenCache().keys());
+    const rawAccountIds = Array.from(this.options.getTokenCache().keys());
+    const accountIds = options.force ? rawAccountIds : shuffleAccountIds(rawAccountIds);
     const result: AccountLeaseQuotaCatalogRefreshResult = {
       refreshed: 0,
       skipped: 0,
       failed: 0,
       account_ids: [],
     };
+    const abortController = new AbortController();
+    this.catalogAbortController = abortController;
+    const getStaggerMs = this.options.backgroundStaggerDelayMs ?? defaultBackgroundStaggerDelayMs;
 
     let cursor = 0;
     const worker = async (): Promise<void> => {
       for (;;) {
-        const accountId = accountIds[cursor];
+        if (this.generation !== options.generation || this.snapshotReloadGeneration !== undefined || abortController.signal.aborted) {
+          return;
+        }
+        const index = cursor;
+        const accountId = accountIds[index];
         cursor += 1;
         if (!accountId) {
           return;
+        }
+        if (!options.force && index > 0) {
+          await waitAbortable(getStaggerMs(), abortController.signal);
+          if (this.generation !== options.generation || this.snapshotReloadGeneration !== undefined || abortController.signal.aborted) {
+            return;
+          }
         }
 
         const refreshed = await this.refreshAccountQuota(accountId, options);
@@ -196,11 +241,17 @@ export class AccountLeaseQuotaRefreshPolicy {
       }
     };
 
-    await Promise.all(
-      Array.from({ length: Math.min(QUOTA_REFRESH_CONCURRENCY, accountIds.length) }, () =>
-        worker(),
-      ),
-    );
+    try {
+      await Promise.all(
+        Array.from({ length: Math.min(QUOTA_REFRESH_CONCURRENCY, accountIds.length) }, () =>
+          worker(),
+        ),
+      );
+    } finally {
+      if (this.catalogAbortController === abortController) {
+        this.catalogAbortController = undefined;
+      }
+    }
 
     const completedAtMs = Date.now();
     if (result.refreshed > 0 || accountIds.length === 0) {
