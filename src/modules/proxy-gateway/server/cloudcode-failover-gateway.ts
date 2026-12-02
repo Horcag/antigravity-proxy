@@ -3,7 +3,7 @@ import { observeAttemptStart, observeAccountOutcome, observeUpstreamStreamFailur
 import { observedModelIdentifier } from '../../../observability/metadata';
 import http from 'node:http';
 import http2 from 'node:http2';
-import https from 'node:https';
+import { openUpstreamHttpsRequest, type UpstreamHttpsRequestOptions } from './go-upstream-transport';
 import crypto from 'node:crypto';
 import zlib from 'node:zlib';
 import type { Readable } from 'node:stream';
@@ -511,6 +511,7 @@ export class CloudCodeFailoverGateway {
         const upstreamResult = await this.executeUpstreamCall(
           method, attemptUrlPath, upstreamHeaders, payloadToSend, targetHost,
           (upReq) => { currentUpstreamReq = upReq; }, deadlineAt, hasAlternatives,
+          account?.id ? `account:${account.id}` : 'client:passthrough', account?.token?.upstream_proxy_url || account?.proxy_url,
         );
         const { statusCode, headers, bodyStream, bufferedBody } = upstreamResult;
         currentUpstreamRes = bodyStream;
@@ -1384,6 +1385,7 @@ export class CloudCodeFailoverGateway {
     onReqCreated?: (req: http.ClientRequest) => void,
     deadlineAt?: number,
     hasAlternativeAccounts: boolean = false,
+    transportKey?: string, upstreamProxy?: string,
   ): Promise<{
     statusCode: number;
     headers: http.IncomingHttpHeaders;
@@ -1397,22 +1399,16 @@ export class CloudCodeFailoverGateway {
         reject(new Error('Upstream attempt deadline exceeded before start'));
         return;
       }
-      // When alternative accounts are available in the pool, fail fast on hanging upstream (20s)
-      // to allow attempting other accounts before logical request deadline (120s) expires.
-      // If no alternatives, allow slightly longer (35s) but still bounded.
+      // When alternative accounts are available in the pool, fail fast on hanging upstream.
       const defaultAttemptTimeoutMs = hasAlternativeAccounts ? 60000 : 90000;
       const attemptTimeoutMs = Math.min(defaultAttemptTimeoutMs, remainingDeadlineMs);
-      const options: https.RequestOptions = {
-        hostname: upstreamHost,
-        port: 443,
-        path: url,
-        method,
-        headers,
-        timeout: 300000, // Inactivity timeout on socket
+      const options: UpstreamHttpsRequestOptions = {
+        hostname: upstreamHost, port: 443, path: url, method, headers,
+        timeout: 300000, transportKey, upstreamProxy,
       };
       let settled = false, deadlineTimer: NodeJS.Timeout | null = null, upstreamResRef: http.IncomingMessage | null = null;
       const cleanupCall = () => { if (deadlineTimer) { clearTimeout(deadlineTimer); deadlineTimer = null; } };
-      const upstreamReq = https.request(options, (upstreamRes) => {
+      const upstreamReq = openUpstreamHttpsRequest(options, (upstreamRes) => {
         upstreamResRef = upstreamRes;
         const statusCode = upstreamRes.statusCode || 200;
         // If error status, buffer entire error body before deciding (bounded to 1 MiB)

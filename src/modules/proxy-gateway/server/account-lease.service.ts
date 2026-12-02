@@ -212,7 +212,7 @@ export class AccountLeaseService implements OnModuleInit, OnModuleDestroy {
   async onModuleInit() {
     await ProductionOwnerGate.acquireExclusiveOwnership();
     await this.loadAccounts();
-    void runReleaseBackground(() => this.refreshQuotaCatalog({ force: true })).catch((err) => this.logger.warn('Startup quota refresh failed', err));
+    void runReleaseBackground(() => this.refreshQuotaCatalog({ force: false })).catch((err) => this.logger.warn('Startup quota refresh failed', err));
     this.startQuotaCatalogRefreshTimer();
   }
   async onModuleDestroy() {
@@ -990,7 +990,7 @@ export class AccountLeaseService implements OnModuleInit, OnModuleDestroy {
     this.quotaCatalogRefreshTimer = setInterval(() => {
       void runReleaseBackground(async () => {
         try { CaManager.ensureAgyLauncher(); } catch { /* empty */ }
-        return this.refreshQuotaCatalog({ force: true });
+        return this.refreshQuotaCatalog({ force: false });
       }).catch((error: unknown) => {
         this.logger.warn('Scheduled quota catalog refresh failed', error);
       });

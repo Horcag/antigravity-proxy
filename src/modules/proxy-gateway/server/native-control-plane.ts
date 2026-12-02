@@ -1,10 +1,10 @@
 import http from 'node:http';
 import http2 from 'node:http2';
-import https from 'node:https';
 import { Transform } from 'node:stream';
 import { getServerConfig } from '../../../server/server-config';
 import { parseTargetAuthority } from './cert/ca-manager';
 import { composeAttemptRequest } from './cloudcode-request-adapter';
+import { openUpstreamHttpsRequest } from './go-upstream-transport';
 import { copyEndToEndHeaders } from './native-upstream-headers';
 import { tryBufferAndProjectQuotaResponse, type PoolQuotaProjectionSnapshot } from './cloudcode-quota-projection';
 
@@ -90,7 +90,7 @@ export async function forwardNativeControlPlane(
     res.once('finish', onFinished);
     limiter.once('error', () => fail(bytes > 64 * 1024 * 1024 ? 413 : 502));
     try {
-      upstream = https.request({ hostname: targetHost, port: 443, path: urlPath, method: req.method || 'POST', headers }, (incoming) => {
+      upstream = openUpstreamHttpsRequest({ hostname: targetHost, port: 443, path: urlPath, method: req.method || 'POST', headers, transportKey: 'client:passthrough' }, (incoming) => {
         if (settled) { incoming.destroy(); return; }
         response = incoming;
         const responseHeaders = copyEndToEndHeaders(incoming.headers);

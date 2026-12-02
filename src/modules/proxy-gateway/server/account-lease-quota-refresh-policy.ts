@@ -1,5 +1,6 @@
 import { randomInt } from 'node:crypto';
 import type { AccountLeaseAccountStore, AccountLeaseUpstream } from './account-lease-adapters';
+import { runWithGoTransportKey } from './go-upstream-transport';
 import type { CloudQuotaData, CloudQuotaModelInfo } from '@/modules/cloud-account/types';
 import { tryRecordQuotaSnapshot } from '@/observability/request-history';
 import { isAICreditsAuthenticationError } from '@/modules/cloud-account/services/ai-credits-authentication-error';
@@ -50,7 +51,7 @@ function defaultBackgroundStaggerDelayMs(): number {
   if (process.env.NODE_ENV === 'test' || process.env.VITEST === 'true') {
     return 0;
   }
-  return randomInt(1000, 3001);
+  return randomInt(3000, 8001);
 }
 
 function waitAbortable(ms: number, signal?: AbortSignal): Promise<void> {
@@ -241,9 +242,10 @@ export class AccountLeaseQuotaRefreshPolicy {
       }
     };
 
+    const concurrency = options.force ? QUOTA_REFRESH_CONCURRENCY : 1;
     try {
       await Promise.all(
-        Array.from({ length: Math.min(QUOTA_REFRESH_CONCURRENCY, accountIds.length) }, () =>
+        Array.from({ length: Math.min(concurrency, accountIds.length) }, () =>
           worker(),
         ),
       );
@@ -317,9 +319,11 @@ export class AccountLeaseQuotaRefreshPolicy {
       }
       const latestToken = this.options.getTokenCache().get(accountId) ?? tokenData;
       currentToken = latestToken;
-      const latestQuota = await this.options.upstream.fetchQuota(
-        latestToken.access_token,
-        latestToken.upstream_proxy_url,
+      const latestQuota = await runWithGoTransportKey(`account:${accountId}`, () =>
+        this.options.upstream.fetchQuota(
+          latestToken.access_token,
+          latestToken.upstream_proxy_url,
+        ),
       );
       if (!this.canApplyQuotaRefresh(accountId, latestToken, generation)) {
         return null;

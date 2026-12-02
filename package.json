@@ -13,7 +13,7 @@
     "npm": ">=10"
   },
   "scripts": {
-    "build": "npm run build:server && npm run build:web && node scripts/copy-web-build.mjs",
+    "build": "npm run build:server && npm run build:web && node scripts/copy-web-build.mjs && node scripts/build-go-transport.mjs",
     "start": "node dist/cli.js serve",
     "dev": "node --import tsx src/cli.ts serve",
     "type-check": "npm run type-check:server && npm --prefix web run type-check",
