@@ -352,9 +352,11 @@ export async function fetchWithGoTransport(
   const bodyBuf =
     typeof init.body === 'string'
       ? Buffer.from(init.body, 'utf-8')
-      : init.body instanceof Uint8Array
-        ? Buffer.from(init.body)
-        : undefined;
+      : init.body instanceof URLSearchParams
+        ? Buffer.from(init.body.toString(), 'utf-8')
+        : init.body instanceof Uint8Array
+          ? Buffer.from(init.body)
+          : undefined;
   if (bodyBuf) {
     headers['content-length'] = String(bodyBuf.length);
   }

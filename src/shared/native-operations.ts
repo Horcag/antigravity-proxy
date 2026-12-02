@@ -25,6 +25,9 @@ export const CONTROL_REST_PATHS = new Set([
 export function isNativeControlPlaneRequest(method: string, urlPath: string): boolean {
   const upperMethod = method.toUpperCase();
   const pathname = urlPath.split(/[?#]/, 1)[0];
+  if (upperMethod === 'GET' && pathname === '/' && !urlPath.includes('#')) {
+    return true;
+  }
   if (CONTROL_REST_PATHS.has(pathname) && !urlPath.includes('#')) {
     return upperMethod === 'GET' || upperMethod === 'POST';
   }

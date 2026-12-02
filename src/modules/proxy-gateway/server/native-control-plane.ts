@@ -7,6 +7,7 @@ import { composeAttemptRequest } from './cloudcode-request-adapter';
 import { openUpstreamHttpsRequest } from './go-upstream-transport';
 import { copyEndToEndHeaders } from './native-upstream-headers';
 import { tryBufferAndProjectQuotaResponse, type PoolQuotaProjectionSnapshot } from './cloudcode-quota-projection';
+import type { PassiveNativeQuotaObserver } from './passive-native-quota';
 
 import { isNativeControlPlaneRequest } from '../../../shared/native-operations';
 export { isNativeControlPlaneRequest } from '../../../shared/native-operations';
@@ -17,6 +18,7 @@ export async function forwardNativeControlPlane(
   targetHost: string,
   urlPath: string,
   getQuotaSnapshot?: () => PoolQuotaProjectionSnapshot,
+  onObservedUpstreamQuota?: PassiveNativeQuotaObserver,
 ): Promise<void> {
   if (!parseTargetAuthority(targetHost) || !isNativeControlPlaneRequest(req.method || 'POST', urlPath)) {
     throw new Error('Native control destination is not permitted');
@@ -103,6 +105,7 @@ export async function forwardNativeControlPlane(
           const projected = await tryBufferAndProjectQuotaResponse({
             urlPath, statusCode, headers: responseHeaders, firstChunk: null,
             bodyStream: incoming, req, res, isClientAborted: () => settled, getSnapshot: getQuotaSnapshot,
+            onObservedUpstreamQuota, authorizationHeader: req.headers.authorization,
           });
           if (settled || (projected.handled && projected.aborted)) return;
           if (incoming.destroyed && !incoming.complete) { fail(502); return; }

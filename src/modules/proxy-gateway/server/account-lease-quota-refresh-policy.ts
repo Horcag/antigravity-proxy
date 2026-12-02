@@ -1,6 +1,8 @@
 import { randomInt } from 'node:crypto';
 import type { AccountLeaseAccountStore, AccountLeaseUpstream } from './account-lease-adapters';
 import { runWithGoTransportKey } from './go-upstream-transport';
+import { extractBearerToken, extractPassiveQuotaUpdate, findAccountIdByAccessToken } from './passive-native-quota';
+import type { QuotaProjectionEndpointKind } from './cloudcode-quota-projection';
 import type { CloudQuotaData, CloudQuotaModelInfo } from '@/modules/cloud-account/types';
 import { tryRecordQuotaSnapshot } from '@/observability/request-history';
 import { isAICreditsAuthenticationError } from '@/modules/cloud-account/services/ai-credits-authentication-error';
@@ -285,6 +287,11 @@ export class AccountLeaseQuotaRefreshPolicy {
     if (cooldownUntil > options.nowMs) {
       return Promise.resolve(null);
     }
+    const existingToken = this.options.getTokenCache().get(accountId);
+    if (!options.force && existingToken?.last_successful_quota_refresh_at &&
+      options.nowMs - existingToken.last_successful_quota_refresh_at < QUOTA_REFRESH_INTERVAL_MS) {
+      return Promise.resolve(null);
+    }
 
     const refresh = this.refreshAccountQuotaLocked(accountId, options.nowMs, options.generation);
     this.accountRefreshLocks.set(accountId, refresh);
@@ -387,6 +394,18 @@ export class AccountLeaseQuotaRefreshPolicy {
     try { await this.options.suspendAccount(accountId); }
     catch { this.options.logger.warn('Account suspension persistence failed; account remains fenced'); }
     return false;
+  }
+
+  observePassiveQuota(endpointKind: QuotaProjectionEndpointKind, rawPayload: Record<string, unknown>, authorizationHeader?: string, nowMs = Date.now()): boolean {
+    if (this.snapshotReloadGeneration !== undefined) return false;
+    const accessToken = extractBearerToken(authorizationHeader);
+    if (!accessToken) return false;
+    const accountId = findAccountIdByAccessToken(this.options.getTokenCache(), accessToken);
+    if (!accountId) return false;
+    const tokenData = this.options.getTokenCache().get(accountId);
+    if (!tokenData) return false;
+    const updatedQuota = extractPassiveQuotaUpdate(endpointKind, rawPayload, tokenData.quota);
+    return updatedQuota ? this.applyQuotaRefresh(accountId, tokenData, updatedQuota, nowMs, this.generation) : false;
   }
 
   private applyQuotaRefresh(

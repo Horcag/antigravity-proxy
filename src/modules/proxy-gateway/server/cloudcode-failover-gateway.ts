@@ -115,9 +115,9 @@ export class CloudCodeFailoverGateway {
     if (isNativeControlPlaneRequest(method, urlPath)) {
       receiptOwner.expectDownstreamCommit('validated_response');
       const leases = this.accountLeaseService;
-      const getQuotaSnapshot = typeof leases?.getPoolQuotaProjectionSnapshot === 'function'
-        ? () => leases.getPoolQuotaProjectionSnapshot() : undefined;
-      await forwardNativeControlPlane(req, res, targetHost, urlPath, getQuotaSnapshot);
+      const getQuotaSnapshot = typeof leases?.getPoolQuotaProjectionSnapshot === 'function' ? () => leases.getPoolQuotaProjectionSnapshot() : undefined;
+      const onObserved = typeof leases?.observePassiveNativeQuota === 'function' ? leases.observePassiveNativeQuota.bind(leases) : undefined;
+      await forwardNativeControlPlane(req, res, targetHost, urlPath, getQuotaSnapshot, onObserved);
       return;
     }
     const requestAbortController = new AbortController(), LOGICAL_REQUEST_DEADLINE_MS = (getServerConfig()?.request_timeout ?? 120) * 1000, affinityOwnerTimeoutMs = LOGICAL_REQUEST_DEADLINE_MS + 5000;

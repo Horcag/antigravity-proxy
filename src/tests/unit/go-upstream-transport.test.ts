@@ -7,6 +7,9 @@ import path from 'node:path';
 import type { TLSSocket } from 'node:tls';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { GoogleAPIService } from '../../modules/cloud-account/services/GoogleAPIService';
+import { AccountLeaseQuotaRefreshPolicy } from '../../modules/proxy-gateway/server/account-lease-quota-refresh-policy';
+import type { AccountLeaseTokenData } from '../../modules/proxy-gateway/server/account-lease-token-types';
+import { RateLimitTracker } from '../../modules/proxy-gateway/server/rate-limit-tracker';
 import { isNativeControlPlaneRequest } from '../../shared/native-operations';
 import { normalizedRoute, requestMetadata } from '../../observability/metadata';
 import {
@@ -179,6 +182,16 @@ describe('Go 1.26 native HTTP/2 upstream transport', () => {
     expect(await fetchResp.text()).toBe('part1:{"project":"p1"}');
     expect(seen[3].remotePort).toBe(seen[0].remotePort);
 
+    // fetchWithGoTransport also routes URLSearchParams (OAuth form-urlencoded) through Go HTTP/2.
+    const oauthResp = await fetchWithGoTransport(`https://127.0.0.1:${port}/token`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded', Authorization: 'Bearer tok-alpha' },
+      body: new URLSearchParams({ grant_type: 'refresh_token', refresh_token: 'ref-1' }),
+      transportKey: 'account:alpha',
+    });
+    expect(oauthResp.status).toBe(200);
+    expect(await oauthResp.text()).toBe('part1:grant_type=refresh_token&refresh_token=ref-1');
+
     await stopGoUpstreamTransport();
     expect(isGoUpstreamTransportReady()).toBe(false);
     expect(fs.existsSync(socketPath)).toBe(false);
@@ -249,7 +262,52 @@ describe('Go 1.26 native HTTP/2 upstream transport', () => {
     ]) {
       expect(isNativeControlPlaneRequest('POST', rpc)).toBe(true);
     }
+    expect(isNativeControlPlaneRequest('GET', '/')).toBe(true);
+    expect(isNativeControlPlaneRequest('POST', '/')).toBe(false);
     expect(isNativeControlPlaneRequest('POST', '/v1internal:streamGenerateContent')).toBe(false);
     expect(isNativeControlPlaneRequest('POST', '/v1internal:unknown')).toBe(false);
+  });
+
+  it('passively updates matching pool account quota from native IDE responses and skips redundant background poll', async () => {
+    const tokenA: AccountLeaseTokenData = {
+      account_id: 'acc-a',
+      email: 'a@example.invalid',
+      access_token: 'tok-live-a',
+      refresh_token: 'ref-a',
+      token_type: 'Bearer',
+      expires_in: 3600,
+      expiry_timestamp: Math.floor(Date.now() / 1000) + 3600,
+      model_quotas: {},
+      model_limits: {},
+      model_reset_times: {},
+      model_forwarding_rules: {},
+    };
+    const tokens = new Map<string, AccountLeaseTokenData>([['acc-a', tokenA]]);
+    const fetchQuota = vi.fn().mockResolvedValue({ models: {}, last_updated: Date.now() });
+    const policy = new AccountLeaseQuotaRefreshPolicy({
+      accountStore: { updateQuotaIfCurrent: () => true } as never,
+      upstream: { fetchQuota } as never,
+      getTokenCache: () => tokens,
+      hydrateTokenIfNeeded: vi.fn().mockResolvedValue(true),
+      hydrateTokenAfterAuthFailure: vi.fn().mockResolvedValue(false),
+      getRateLimitTracker: () => new RateLimitTracker(),
+      suspendAccount: vi.fn().mockResolvedValue(undefined),
+      logger: { log: vi.fn(), warn: vi.fn() },
+    });
+
+    const nowMs = Date.now();
+    const updated = policy.observePassiveQuota(
+      'fetchAvailableModels',
+      { models: { 'gemini-4-neon-high': { quotaInfo: { remainingFraction: 0.77, resetTime: '2026-12-03T00:00:00Z' } } } },
+      'Bearer tok-live-a',
+      nowMs,
+    );
+    expect(updated).toBe(true);
+    expect(tokenA.model_quotas['gemini-4-neon-high']).toBe(77);
+    expect(tokenA.last_successful_quota_refresh_at).toBe(nowMs);
+
+    const bg = await policy.refreshQuotaCatalog({ force: false, nowMs: nowMs + 60_000 });
+    expect(bg.skipped).toBe(1);
+    expect(fetchQuota).not.toHaveBeenCalled();
   });
 });

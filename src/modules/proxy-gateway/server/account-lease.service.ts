@@ -967,41 +967,34 @@ export class AccountLeaseService implements OnModuleInit, OnModuleDestroy {
     await this.refreshQuotaCatalog();
     return this.getAllCollectedModels();
   }
-  private getAvailableModelsFromToken(tokenData: TokenData): Set<string> {
-    return this.modelPolicy.getAvailableModelsFromToken(tokenData);
-  }
-  private buildDynamicModelCandidates(modelName: string): string[] | null {
-    return this.modelPolicy.buildDynamicModelCandidates(modelName);
-  }
-  resolveDynamicModelForAccount(accountId: string, mappedModel: string): string {
-    return this.modelPolicy.resolveDynamicModelForAccount(accountId, mappedModel);
-  }
-  markModelUnrequestable(accountId: string, modelId: string): void {
-    this.modelPolicy.markModelUnrequestable(accountId, modelId);
-  }
-  getModelOutputLimitForAccount(accountId: string, modelName: string): number | undefined {
-    return this.modelPolicy.getModelOutputLimitForAccount(accountId, modelName);
-  }
-  getModelThinkingBudgetForAccount(accountId: string, modelName: string): number | undefined {
-    return this.modelPolicy.getModelThinkingBudgetForAccount(accountId, modelName);
+  private getAvailableModelsFromToken(tokenData: TokenData): Set<string> { return this.modelPolicy.getAvailableModelsFromToken(tokenData); }
+  private buildDynamicModelCandidates(modelName: string): string[] | null { return this.modelPolicy.buildDynamicModelCandidates(modelName); }
+  resolveDynamicModelForAccount(accountId: string, mappedModel: string): string { return this.modelPolicy.resolveDynamicModelForAccount(accountId, mappedModel); }
+  markModelUnrequestable(accountId: string, modelId: string): void { this.modelPolicy.markModelUnrequestable(accountId, modelId); }
+  getModelOutputLimitForAccount(accountId: string, modelName: string): number | undefined { return this.modelPolicy.getModelOutputLimitForAccount(accountId, modelName); }
+  getModelThinkingBudgetForAccount(accountId: string, modelName: string): number | undefined { return this.modelPolicy.getModelThinkingBudgetForAccount(accountId, modelName); }
+  observePassiveNativeQuota(endpointKind: 'fetchAvailableModels' | 'retrieveUserQuotaSummary' | 'retrieveUserQuota', rawPayload: Record<string, unknown>, authorizationHeader?: string): boolean {
+    return this.quotaRefreshPolicy.observePassiveQuota(endpointKind, rawPayload, authorizationHeader);
   }
   private startQuotaCatalogRefreshTimer(): void {
     this.stopQuotaCatalogRefreshTimer();
-    this.quotaCatalogRefreshTimer = setInterval(() => {
-      void runReleaseBackground(async () => {
-        try { CaManager.ensureAgyLauncher(); } catch { /* empty */ }
-        return this.refreshQuotaCatalog({ force: false });
-      }).catch((error: unknown) => {
-        this.logger.warn('Scheduled quota catalog refresh failed', error);
-      });
-    }, this.quotaCatalogRefreshIntervalMs);
-    this.quotaCatalogRefreshTimer.unref?.();
+    const scheduleNext = () => {
+      const jitterMs = process.env.NODE_ENV === 'test' || process.env.VITEST === 'true' ? 0 : randomInt(60_000, 360_001);
+      this.quotaCatalogRefreshTimer = setTimeout(() => {
+        if (!this.quotaCatalogRefreshTimer) return;
+        void runReleaseBackground(async () => {
+          try { CaManager.ensureAgyLauncher(); } catch { /* empty */ }
+          return this.refreshQuotaCatalog({ force: false });
+        }).catch((error: unknown) => { this.logger.warn('Scheduled quota catalog refresh failed', error); })
+          .finally(() => { if (this.quotaCatalogRefreshTimer) scheduleNext(); });
+      }, this.quotaCatalogRefreshIntervalMs + jitterMs);
+      this.quotaCatalogRefreshTimer.unref?.();
+    };
+    scheduleNext();
   }
   private stopQuotaCatalogRefreshTimer(): void {
-    if (!this.quotaCatalogRefreshTimer) {
-      return;
-    }
-    clearInterval(this.quotaCatalogRefreshTimer);
+    if (!this.quotaCatalogRefreshTimer) return;
+    clearTimeout(this.quotaCatalogRefreshTimer);
     this.quotaCatalogRefreshTimer = undefined;
   }
 

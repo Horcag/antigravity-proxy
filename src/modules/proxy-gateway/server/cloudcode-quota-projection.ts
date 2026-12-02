@@ -4,6 +4,7 @@ import type { CloudQuotaGroup } from '@/modules/cloud-account/types';
 import { classifyModelQuotaPool, classifyQuotaBucketPool } from './account-lease-quota-policy';
 import { decompressBody } from './cloudcode-request-adapter';
 import { normalizeModelId } from './account-lease-token-types';
+import type { PassiveNativeQuotaObserver } from './passive-native-quota';
 
 export type QuotaProjectionEndpointKind =
   | 'fetchAvailableModels'
@@ -280,9 +281,10 @@ export function projectPoolQuotaResponseBuffer(
   rawBuffer: Buffer,
   contentEncoding: string | string[] | undefined,
   snapshot: PoolQuotaProjectionSnapshot | undefined,
+  onObserved?: (endpointKind: QuotaProjectionEndpointKind, rawPayload: Record<string, unknown>) => void,
 ): { body: Buffer; modified: boolean } {
   const endpointKind = getQuotaProjectionEndpointKind(urlPath);
-  if (!endpointKind || !snapshot || snapshot.accounts.length === 0 || rawBuffer.length === 0) {
+  if (!endpointKind || rawBuffer.length === 0) {
     return { body: rawBuffer, modified: false };
   }
 
@@ -295,6 +297,16 @@ export function projectPoolQuotaResponseBuffer(
   try {
     parsed = JSON.parse(decomp.text);
   } catch {
+    return { body: rawBuffer, modified: false };
+  }
+
+  if (onObserved && parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+    try {
+      onObserved(endpointKind, parsed as Record<string, unknown>);
+    } catch { /* Passive quota observation must never disrupt response projection. */ }
+  }
+
+  if (!snapshot || snapshot.accounts.length === 0) {
     return { body: rawBuffer, modified: false };
   }
 
@@ -319,6 +331,8 @@ export async function tryBufferAndProjectQuotaResponse(params: {
   res: { once?: (...args: any[]) => any; removeListener?: (...args: any[]) => any; destroyed?: boolean };
   isClientAborted: () => boolean;
   getSnapshot?: () => PoolQuotaProjectionSnapshot;
+  onObservedUpstreamQuota?: PassiveNativeQuotaObserver;
+  authorizationHeader?: string | string[];
 }): Promise<
   | { handled: false; initialChunk: Buffer | null }
   | { handled: true; aborted: true }
@@ -400,11 +414,15 @@ export async function tryBufferAndProjectQuotaResponse(params: {
   }
 
   const rawPayload = Buffer.concat(chunks);
+  const auth = Array.isArray(params.authorizationHeader) ? params.authorizationHeader[0] : params.authorizationHeader;
   const projected = projectPoolQuotaResponseBuffer(
     params.urlPath,
     rawPayload,
     params.headers['content-encoding'],
     params.getSnapshot(),
+    params.onObservedUpstreamQuota
+      ? (kind, payload) => params.onObservedUpstreamQuota?.(kind, payload, auth)
+      : undefined,
   );
   if (projected.modified) {
     const outHeaders: http.IncomingHttpHeaders = { ...params.headers };

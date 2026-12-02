@@ -1,41 +1,18 @@
 import { Logger } from '@nestjs/common';
+import { CONTROL_OPERATIONS } from '../../../shared/native-operations';
 import type { FailureEvidence } from './upstream-failure.js';
 import type { RecoveryAction } from './upstream-retry-decision.js';
 
 const logger = new Logger('CloudCodeDiagnostics');
 
 const ALLOWED_OPERATIONS = new Set([
+  ...CONTROL_OPERATIONS,
   'streamGenerateContent',
   'generateContent',
   'countTokens',
   'predict',
   'streamRawPredict',
   'loadModel',
-  'loadCodeAssist',
-  'fetchUserInfo',
-  'fetchAvailableModels',
-  'retrieveUserQuota',
-  'retrieveUserQuotaSummary',
-  'fetchLicenses',
-  'fetchCredits',
-  'listAgents',
-  'listInstances',
-  'listAuthorizedDevices',
-  'listRemoteRepositories',
-  'listCloudAICompanionProjects',
-  'listModelConfigs',
-  'listExperiments',
-  'fetchCodeCustomizationState',
-  'fetchAdminControls',
-  'getCodeAssistGlobalUserSetting',
-  'fetchQuotaStatus',
-  'fetchConfig',
-  'fetchFromTrawlerCache',
-  'recordTrajectoryAnalytics',
-  'writeTrajectoryAcls',
-  'recordCodeAssistMetrics',
-  'recordClientEvent',
-  'recordSmartchoicesFeedback',
   'rewriteUri',
   'completeCode',
   'generateChat',

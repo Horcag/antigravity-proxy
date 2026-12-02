@@ -557,12 +557,9 @@ export class GoogleAPIService {
       logger.info('[GoogleAPIService] OAuth request options: operation=token_exchange');
 
       const request = createDisposableRequestSignal(REQUEST_TIMEOUT_MS);
-      const response = await fetch(URLS.TOKEN, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-        body: params,
-        signal: request.signal,
-        ...fetchOpts,
+      const response = await fetchWithGoTransport(URLS.TOKEN, {
+        method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: params, signal: request.signal, proxyUrl, ...fetchOpts,
       })
         .catch((error: unknown) => {
           logger.error('[GoogleAPIService] OAuth request failed: operation=token_exchange');
@@ -623,12 +620,12 @@ export class GoogleAPIService {
 
       logger.info('[GoogleAPIService] OAuth request: operation=token_refresh');
       const request = createDisposableRequestSignal(REQUEST_TIMEOUT_MS, options?.signal);
-      const response = await fetch(URLS.TOKEN, {
+      const response = await fetchWithGoTransport(URLS.TOKEN, {
         method: 'POST',
         headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
         body: params,
-        // Keep the caller deadline attached while reading the OAuth response body.
         signal: options?.signal ?? request.signal,
+        proxyUrl,
         ...this.getFetchOptions(proxyUrl),
       })
         .catch((error: unknown) => {
@@ -671,9 +668,10 @@ export class GoogleAPIService {
    */
   static async getUserInfo(accessToken: string, proxyUrl?: string): Promise<UserInfo> {
     const request = createDisposableRequestSignal(REQUEST_TIMEOUT_MS);
-    const response = await fetch(URLS.USER_INFO, {
+    const response = await fetchWithGoTransport(URLS.USER_INFO, {
       headers: { Authorization: `Bearer ${accessToken}` },
       signal: request.signal,
+      proxyUrl,
       ...this.getFetchOptions(proxyUrl),
     })
       .catch((error: unknown) => {

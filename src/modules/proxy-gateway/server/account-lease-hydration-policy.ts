@@ -1,5 +1,6 @@
 import type { Logger } from '@nestjs/common';
 import type { AccountLeaseAccountStore, AccountLeaseUpstream } from './account-lease-adapters';
+import { runWithGoTransportKey } from './go-upstream-transport';
 import {
   type AccountLeaseTokenData,
   normalizeClientKey,
@@ -169,10 +170,12 @@ export class AccountLeaseHydrationPolicy {
     const tokenToRefresh = latestToken;
     this.options.logger.log('Token refresh started: operation=refresh_token reason=refresh_required');
     try {
-      const refreshedToken = await this.options.upstream.refreshAccessToken(
-        tokenToRefresh.refresh_token,
-        tokenToRefresh.upstream_proxy_url,
-        tokenToRefresh.oauth_client_key,
+      const refreshedToken = await runWithGoTransportKey(`account:${accountId}`, () =>
+        this.options.upstream.refreshAccessToken(
+          tokenToRefresh.refresh_token,
+          tokenToRefresh.upstream_proxy_url,
+          tokenToRefresh.oauth_client_key,
+        ),
       );
       if (!this.isCurrentToken(accountId, tokenToRefresh)) {
         this.options.logger.debug(
@@ -287,9 +290,11 @@ export class AccountLeaseHydrationPolicy {
     }
 
     try {
-      const fetchedProjectId = await this.options.upstream.fetchProjectId(
-        latestToken.access_token,
-        latestToken.upstream_proxy_url,
+      const fetchedProjectId = await runWithGoTransportKey(`account:${accountId}`, () =>
+        this.options.upstream.fetchProjectId(
+          latestToken.access_token,
+          latestToken.upstream_proxy_url,
+        ),
       );
       if (!this.isCurrentToken(accountId, latestToken)) {
         this.options.logger.debug(
