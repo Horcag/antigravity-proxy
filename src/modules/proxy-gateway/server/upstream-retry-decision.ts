@@ -47,14 +47,14 @@ function deriveTerminalHealthEffect(evidence: FailureEvidence, effectiveModel?: 
     case 'project-context':
       return { kind: 'project-capability-rejected' };
     case 'permission-denied':
+      if (evidence.ruleId === 'google.location.unsupported-location') {
+        return { kind: 'rate-limited', isQuota: false };
+      }
       if (
-        evidence.ruleId === 'google.location.unsupported-location' ||
+        evidence.ruleId === 'google.tos.violation' ||
         evidence.ruleId === 'google.account.validation-required' ||
         evidence.ruleId === 'google.account.ineligible'
       ) {
-        return { kind: 'rate-limited', isQuota: false };
-      }
-      if (evidence.ruleId === 'google.tos.violation') {
         return { kind: 'credential-rejected' };
       }
       return { kind: 'none' };
@@ -134,11 +134,12 @@ export function evaluateRetryDecision(params: EvaluateRetryParams): RetryDecisio
           ? { kind: 'migrate-account', reason: 'permission-denied' }
           : { kind: 'commit-error' },
         healthEffect:
-          evidence.ruleId === 'google.location.unsupported-location' ||
-          evidence.ruleId === 'google.account.validation-required' ||
-          evidence.ruleId === 'google.account.ineligible'
+          evidence.ruleId === 'google.location.unsupported-location'
             ? { kind: 'rate-limited', isQuota: false }
-            : { kind: 'none' }, // CRUCIAL: zero credential penalty for generic permission-denied, never markAsForbidden!
+            : evidence.ruleId === 'google.account.validation-required' ||
+                evidence.ruleId === 'google.account.ineligible'
+              ? { kind: 'credential-rejected' }
+              : { kind: 'none' }, // CRUCIAL: zero credential penalty for generic permission-denied, never markAsForbidden!
       };
 
     case 'model-capability':

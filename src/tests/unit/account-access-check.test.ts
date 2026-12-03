@@ -290,7 +290,7 @@ describe('explicit account access checks', () => {
     });
     expect(decision).toEqual({
       action: { kind: 'migrate-account', reason: 'permission-denied' },
-      healthEffect: { kind: 'rate-limited', isQuota: false },
+      healthEffect: { kind: 'credential-rejected' },
     });
   });
 });
