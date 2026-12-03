@@ -31,6 +31,7 @@ var allowedProductionHosts = map[string]struct{}{
 	"preprod-daily-cloudcode-pa.sandbox.googleapis.com": {},
 	"oauth2.googleapis.com":                             {},
 	"www.googleapis.com":                                {},
+	"generativelanguage.googleapis.com":                 {},
 }
 
 var hopByHopHeaders = map[string]struct{}{

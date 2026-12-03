@@ -1,11 +1,12 @@
-import { randomUUID } from 'node:crypto';
+import { randomInt, randomUUID } from 'node:crypto';
 import { NotFoundException } from '@nestjs/common';
 import type { CloudAccount } from '@/modules/cloud-account/types';
 import { accountAccessCheckIdentity, type AccountAccessCheck } from '@/modules/cloud-account/access-check';
 import { CloudAccountRepo } from '@/modules/cloud-account/persistence/cloudHandler';
 import { GoogleAPIService } from '@/modules/cloud-account/services/GoogleAPIService';
 import { GeminiClient } from '@/modules/proxy-gateway/server/clients/gemini.client';
-import { buildUserAgent, FALLBACK_VERSION, resolveLocalInstalledVersion } from '@/modules/proxy-gateway/server/request-user-agent';
+import { fetchWithGoTransport, runWithGoTransportKey } from '@/modules/proxy-gateway/server/go-upstream-transport';
+import { buildUserAgent, resolveEffectiveUpstreamVersion } from '@/modules/proxy-gateway/server/request-user-agent';
 import { classifyUpstreamFailure } from '@/modules/proxy-gateway/server/upstream-failure';
 
 type ProbeResult = Pick<AccountAccessCheck, 'outcome' | 'reason' | 'message' | 'evidence'>;
@@ -63,7 +64,12 @@ export class AccountAccessCheckService {
     if (this.batch) return this.batch;
     this.batch = (async () => {
       const results: AccountAccessCheck[] = [];
-      for (const account of await CloudAccountRepo.getAccounts()) {
+      const accounts = await CloudAccountRepo.getAccounts();
+      const stagger = process.env.NODE_ENV !== 'test' && process.env.VITEST !== 'true';
+      for (const [index, account] of accounts.entries()) {
+        if (stagger && index > 0) {
+          await new Promise((resolve) => setTimeout(resolve, randomInt(2500, 5001)));
+        }
         try { results.push(await this.check(account.id)); }
         catch (error) { if (!(error instanceof NotFoundException)) throw error; }
       }
@@ -113,8 +119,11 @@ export class AccountAccessCheckService {
       .sort((a, b) => Number(!/flash-lite/i.test(a)) - Number(!/flash-lite/i.test(b)) || b.localeCompare(a, 'en', { numeric: true }));
     const model = models.includes('gemini-3.5-flash-lite') ? 'gemini-3.5-flash-lite' : models[0] ?? 'gemini-3.5-flash-lite';
     try {
+      const transportKey = `account:${account.id}`;
       const refresh = async () => {
-        const refreshed = await GoogleAPIService.refreshAccessToken(token.refresh_token, proxyUrl, token.oauth_client_key, { signal, reportInvalidGrant: true });
+        const refreshed = await runWithGoTransportKey(transportKey, () =>
+          GoogleAPIService.refreshAccessToken(token.refresh_token, proxyUrl, token.oauth_client_key, { signal, reportInvalidGrant: true }),
+        );
         if (!refreshed.access_token || !Number.isFinite(refreshed.expires_in) || refreshed.expires_in <= 0) throw new Error('MALFORMED_OAUTH');
         token = { ...token, ...refreshed, refresh_token: refreshed.refresh_token || token.refresh_token,
           oauth_client_key: GoogleAPIService.normalizeRefreshedOAuthClientKey(token, refreshed.oauth_client_key),
@@ -124,14 +133,14 @@ export class AccountAccessCheckService {
         identity.value = accountAccessCheckIdentity({ ...account, token });
       };
       if (!token.access_token || token.expiry_timestamp <= Date.now() / 1000 + 30) await refresh();
-      const userAgent = buildUserAgent(resolveLocalInstalledVersion() ?? FALLBACK_VERSION);
+      const userAgent = buildUserAgent(resolveEffectiveUpstreamVersion());
       const endpoint = new GeminiClient().getOrderedInternalBaseUrls()[0];
-      const generate = () => fetch(`${endpoint}:generateContent`, {
+      const generate = () => fetchWithGoTransport(`${endpoint}:generateContent`, {
         method: 'POST', headers: { Authorization: `Bearer ${token.access_token}`, 'Content-Type': 'application/json', 'User-Agent': userAgent },
         body: JSON.stringify({ requestId: randomUUID(), model, userAgent, requestType: 'agent',
           ...(token.project_id ? { project: token.project_id } : {}), enabledCreditTypes: ['GOOGLE_ONE_AI'],
           request: { contents: [{ role: 'user', parts: [{ text: 'Reply OK.' }] }], generationConfig: { maxOutputTokens: 16, temperature: 0 } } }),
-        signal, ...GoogleAPIService.getFetchOptions(proxyUrl),
+        signal, transportKey, proxyUrl, ...GoogleAPIService.getFetchOptions(proxyUrl),
       });
       stage = 'generation';
       let response = await generate();
@@ -150,9 +159,29 @@ export class AccountAccessCheckService {
       response.headers.forEach((value, key) => { headers[key] = value; });
       const evidence = classifyUpstreamFailure({ statusCode: response.status, headers, errorText: text, modelName: model });
       const banned = evidence.ruleId === 'google.tos.violation' && evidence.confidence === 'explicit';
-      return { outcome: banned ? 'banned' : 'inconclusive', reason: banned ? 'tos_violation' : response.ok && evidence.category === 'unknown' ? 'invalid_generation_response' : evidence.category,
-        message: banned ? 'Google явно сообщает об ограничении аккаунта за нарушение условий использования.' : `Доступ к генерации не подтверждён. ${evidence.safeMessage}`,
-        evidence: { stage, model, http_status: response.status, rule_id: evidence.ruleId } };
+      const validationRequired = evidence.ruleId === 'google.account.validation-required';
+      const ineligible = evidence.ruleId === 'google.account.ineligible';
+      const reason = banned ? 'tos_violation'
+        : validationRequired ? 'validation_required'
+        : ineligible ? 'account_ineligible'
+        : response.ok && evidence.category === 'unknown' ? 'invalid_generation_response'
+        : evidence.category;
+      const message = banned
+        ? 'Google явно сообщает об ограничении аккаунта за нарушение условий использования.'
+        : validationRequired
+          ? 'Google требует подтвердить аккаунт (VALIDATION_REQUIRED). Это не перманентный бан: пройдите проверку Google по ссылке или войдите в этот аккаунт в браузере/IDE.'
+          : ineligible
+            ? `Аккаунт ограничен по типу или тарифу Google (${evidence.safeMessage}).`
+            : `Доступ к генерации не подтверждён. ${evidence.safeMessage}`;
+      return {
+        outcome: banned ? 'banned' : 'inconclusive',
+        reason,
+        message,
+        evidence: {
+          stage, model, http_status: response.status, rule_id: evidence.ruleId,
+          ...(evidence.validationUrl ? { validation_url: evidence.validationUrl } : {}),
+        },
+      };
     } catch (error) {
       const revoked = stage === 'oauth' && error instanceof Error && error.message === 'OAUTH_INVALID_GRANT';
       return { outcome: 'inconclusive', reason: signal.aborted ? 'timeout' : revoked ? 'oauth_revoked' : stage === 'oauth' ? 'oauth_failed' : 'request_failed',

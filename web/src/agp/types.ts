@@ -8,7 +8,7 @@ export interface AccessCheck {
   comparison: 'restored' | 'same' | 'changed' | 'first';
   previous_reason?: string;
   previous_checked_at?: string;
-  evidence: { stage: string; model?: string; http_status?: number; rule_id?: string };
+  evidence: { stage: string; model?: string; http_status?: number; rule_id?: string; validation_url?: string };
 }
 export interface Account {
   id: string;

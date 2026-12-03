@@ -10,7 +10,7 @@ export interface AccountAccessCheck {
   comparison: 'restored' | 'same' | 'changed' | 'first';
   previous_reason?: string;
   previous_checked_at?: string;
-  evidence: { stage: 'generation' | 'oauth' | 'configuration'; model?: string; http_status?: number; rule_id?: string };
+  evidence: { stage: 'generation' | 'oauth' | 'configuration'; model?: string; http_status?: number; rule_id?: string; validation_url?: string };
 }
 
 export function accountAccessCheckIdentity(account: CloudAccount): string {

@@ -16,6 +16,7 @@ export interface FailureEvidence {
   safeMessage: string;
   isQuota: boolean;
   rawErrorText?: string;
+  validationUrl?: string;
 }
 
 export interface ClassifyFailureOptions {
@@ -80,6 +81,25 @@ export function buildSafeErrorMessage(
   return `[${ruleId}] ${category.toUpperCase()} (${code})`;
 }
 
+const INELIGIBLE_ACCOUNT_REASONS = new Set([
+  'RESTRICTED_AGE', 'NON_USER_ACCOUNT', 'DASHER_USER', 'BYOID_USER', 'RESTRICTED_DASHER_USER', 'UNSUPPORTED_TIER',
+]);
+
+function toSafeGoogleValidationUrl(candidate: unknown): string | undefined {
+  if (typeof candidate !== 'string') return undefined;
+  const trimmed = candidate.trim();
+  if (!trimmed || trimmed.length > 512) return undefined;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'https:' || parsed.username || parsed.password) return undefined;
+    const host = parsed.hostname.toLowerCase();
+    if (host === 'google.com' || host.endsWith('.google.com') || host === 'antigravity.google') {
+      return parsed.toString();
+    }
+  } catch { /* ignore invalid URLs */ }
+  return undefined;
+}
+
 function makeEvidence(
   cat: FailureCategory,
   rule: string,
@@ -90,8 +110,13 @@ function makeEvidence(
   raw: string,
   isQuota = false,
   conf: 'explicit' | 'heuristic' | 'unknown' = 'explicit',
+  validationUrl?: string,
 ): FailureEvidence {
-  return { category: cat, confidence: conf, source: src, httpStatus: code, rpcStatus: rpc, ruleId: rule, safeMessage: msg, isQuota, rawErrorText: raw };
+  return {
+    category: cat, confidence: conf, source: src, httpStatus: code, rpcStatus: rpc,
+    ruleId: rule, safeMessage: msg, isQuota, rawErrorText: raw,
+    ...(validationUrl ? { validationUrl } : {}),
+  };
 }
 
 export function classifyUpstreamFailure(options: ClassifyFailureOptions): FailureEvidence {
@@ -115,6 +140,7 @@ export function classifyUpstreamFailure(options: ClassifyFailureOptions): Failur
   let rpcStatus: string | undefined;
   let errorInfoReason: string | undefined;
   let errorInfoDomain: string | undefined;
+  let validationUrl: string | undefined;
   let hasFieldViolations = false;
   let hasQuotaViolations = false;
   let isValidJson = false;
@@ -134,6 +160,14 @@ export function classifyUpstreamFailure(options: ClassifyFailureOptions): Failur
             if (type.includes('ErrorInfo')) {
               errorInfoReason = d.reason;
               errorInfoDomain = d.domain;
+              const meta = d.metadata && typeof d.metadata === 'object' ? d.metadata as Record<string, unknown> : undefined;
+              validationUrl = validationUrl ?? toSafeGoogleValidationUrl(
+                meta?.validation_url ?? meta?.validationUrl ?? meta?.verification_url ?? meta?.appeal_url ?? meta?.url,
+              );
+            } else if (type.includes('Help') && Array.isArray(d.links)) {
+              for (const link of d.links) {
+                validationUrl = validationUrl ?? toSafeGoogleValidationUrl(link?.url);
+              }
             } else if (type.includes('BadRequest')) {
               if (Array.isArray(d.fieldViolations) && d.fieldViolations.length > 0) hasFieldViolations = true;
             } else if (type.includes('QuotaFailure')) hasQuotaViolations = true;
@@ -158,7 +192,27 @@ export function classifyUpstreamFailure(options: ClassifyFailureOptions): Failur
     statusCode = 403;
     const rpc = rpcStatus || 'PERMISSION_DENIED';
     return makeEvidence('permission-denied', 'google.tos.violation', source, statusCode, rpc,
-      buildSafeErrorMessage('permission-denied', 'google.tos.violation', rpc, statusCode, 'TOS_VIOLATION'), errorText, false, 'explicit');
+      buildSafeErrorMessage('permission-denied', 'google.tos.violation', rpc, statusCode, 'TOS_VIOLATION'), errorText, false, 'explicit', validationUrl);
+  }
+
+  const isValidationRequired =
+    errorInfoReason === 'VALIDATION_REQUIRED' ||
+    ((statusCode === 403 || rpcStatus === 'PERMISSION_DENIED' || String(grpcHeader) === '7') &&
+      lowerText.includes('validation_required'));
+  if (isValidationRequired) {
+    statusCode = 403;
+    const rpc = rpcStatus || 'PERMISSION_DENIED';
+    const fallbackUrl = validationUrl ?? toSafeGoogleValidationUrl(/https:\/\/[^\s"'<>]+/.exec(errorText)?.[0]);
+    return makeEvidence('permission-denied', 'google.account.validation-required', source, statusCode, rpc,
+      buildSafeErrorMessage('permission-denied', 'google.account.validation-required', rpc, statusCode, 'VALIDATION_REQUIRED'),
+      errorText, false, 'explicit', fallbackUrl);
+  }
+
+  if (errorInfoReason && INELIGIBLE_ACCOUNT_REASONS.has(errorInfoReason)) {
+    const rpc = rpcStatus || 'PERMISSION_DENIED';
+    return makeEvidence('permission-denied', 'google.account.ineligible', source, statusCode >= 400 ? statusCode : 403, rpc,
+      buildSafeErrorMessage('permission-denied', 'google.account.ineligible', rpc, statusCode >= 400 ? statusCode : 403, errorInfoReason),
+      errorText, false, 'explicit', validationUrl);
   }
 
   const isModelInferencePath = !urlPath || /generateContent|streamGenerateContent|countTokens|embedContent|models\//i.test(urlPath);

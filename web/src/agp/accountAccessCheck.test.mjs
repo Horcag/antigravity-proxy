@@ -34,3 +34,19 @@ test('OAuth failure and legacy results do not imply a Google generation response
   assert.match(html, /Проверка остановилась на OAuth: ответ генерации не получен/);
   assert.doesNotMatch(html, /HTTP 403/);
 });
+test('renders clear validation badge and safe Google verification link for VALIDATION_REQUIRED', () => {
+  const html = render({
+    ...result,
+    outcome: 'inconclusive',
+    reason: 'validation_required',
+    message: 'Google требует подтвердить аккаунт (VALIDATION_REQUIRED).',
+    evidence: {
+      stage: 'generation',
+      http_status: 403,
+      rule_id: 'google.account.validation-required',
+      validation_url: 'https://accounts.google.com/signin/continue?sarp=1',
+    },
+  });
+  assert.match(html, /Требуется проверка Google/);
+  assert.match(html, /href="https:\/\/accounts\.google\.com\/signin\/continue\?sarp=1"/);
+});

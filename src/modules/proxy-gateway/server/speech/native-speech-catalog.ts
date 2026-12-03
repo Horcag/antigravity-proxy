@@ -1,5 +1,6 @@
-import { buildUserAgent, FALLBACK_VERSION, resolveLocalInstalledVersion } from '../request-user-agent';
+import { buildUserAgent, resolveEffectiveUpstreamVersion } from '../request-user-agent';
 import { GoogleAPIService } from '@/modules/cloud-account/services/GoogleAPIService';
+import { fetchWithGoTransport } from '../go-upstream-transport';
 
 const CATALOG_URL = 'https://daily-cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels';
 const MAX_CATALOG_BYTES = 1_000_000;
@@ -15,17 +16,18 @@ export async function fetchNativeSpeechModels(
   const requestSignal = signal
     ? AbortSignal.any([signal, AbortSignal.timeout(20_000)])
     : AbortSignal.timeout(20_000);
-  const response = await fetch(CATALOG_URL, {
+  const response = await fetchWithGoTransport(CATALOG_URL, {
     method: 'POST',
     headers: {
       Authorization: `Bearer ${accessToken}`,
-      'User-Agent': buildUserAgent(resolveLocalInstalledVersion() ?? FALLBACK_VERSION),
+      'User-Agent': buildUserAgent(resolveEffectiveUpstreamVersion()),
       'Content-Type': 'application/json',
     },
     body: JSON.stringify(projectId ? { project: projectId } : {}),
     signal: requestSignal,
+    proxyUrl,
     ...GoogleAPIService.getFetchOptions(proxyUrl),
-  } as RequestInit);
+  } as RequestInit & { proxyUrl?: string });
   if (!response.ok) throw new Error(`Native speech catalog request failed: HTTP ${response.status}`);
 
   const declaredSize = Number(response.headers.get('content-length'));

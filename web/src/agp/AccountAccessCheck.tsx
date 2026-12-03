@@ -7,7 +7,13 @@ export function AccessCheckStatus({ result }: { result?: AccessCheck | null }) {
   if (!result) return <small>Доступ ещё не проверен</small>;
   const title = result.outcome === 'working'
     ? result.comparison === 'restored' ? 'Доступ восстановлен' : 'Генерация работает'
-    : result.outcome === 'banned' ? 'Блокировка подтверждена' : 'Результат не определён';
+    : result.outcome === 'banned' ? 'Блокировка подтверждена'
+      : result.reason === 'validation_required' ? 'Требуется проверка Google'
+        : result.reason === 'account_ineligible' ? 'Ограничение типа аккаунта'
+          : 'Результат не определён';
+  const validationUrl = result.evidence.validation_url && result.evidence.validation_url.startsWith('https://')
+    ? result.evidence.validation_url
+    : undefined;
   return (
     <div>
       <span className={`agp-badge ${result.outcome === 'working' ? '' : 'agp-warning'}`}>{title}</span>
@@ -19,6 +25,13 @@ export function AccessCheckStatus({ result }: { result?: AccessCheck | null }) {
           ? 'Проверка остановилась на OAuth: ответ генерации не получен.'
           : 'HTTP-ответ генерации не получен.'}</small>
       <small>{result.message}</small>
+      {validationUrl && (
+        <small>
+          <a href={validationUrl} target="_blank" rel="noopener noreferrer">
+            Открыть проверку Google
+          </a>
+        </small>
+      )}
       <small>
         {result.comparison === 'same' ? 'Та же причина, что в прошлый раз.'
           : result.comparison === 'changed' ? 'Результат изменился.'

@@ -9,7 +9,7 @@
   "files": {
     "scripts/probe-models.ts": 827,
     "scripts/release-lib.sh": 1480,
-    "src/modules/cloud-account/services/GoogleAPIService.ts": 1043,
+    "src/modules/cloud-account/services/GoogleAPIService.ts": 1041,
     "src/modules/config/ipc/manager.ts": 931,
     "src/modules/proxy-gateway/antigravity/ClaudeRequestMapper.ts": 888,
     "src/modules/proxy-gateway/antigravity/ClaudeStreamingMapper.ts": 518,

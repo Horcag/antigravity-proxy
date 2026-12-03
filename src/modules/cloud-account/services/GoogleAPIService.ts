@@ -1008,20 +1008,18 @@ export class GoogleAPIService {
           }
 
           if (!response.ok) {
-            logger.warn(
-              `[GoogleAPIService] Quota summary API endpoint #${endpointIndex + 1} returned ${response.status}`,
-            );
-            if (response.status === 403 && 'project' in currentPayload && !retriedWithoutProject) {
-              logger.warn(
-                '[GoogleAPIService] Quota summary returned 403 with project ID, retrying without project ID',
-              );
-              currentPayload = {};
-              retriedWithoutProject = true;
-              continue;
+            logger.warn(`[GoogleAPIService] Quota summary API endpoint #${endpointIndex + 1} returned ${response.status}`);
+            if (response.status === 403) {
+              const errText = typeof response.text === 'function' ? await response.text().catch(() => '') : '';
+              if (/VALIDATION_REQUIRED|TOS_VIOLATION/i.test(errText)) return undefined;
+              if ('project' in currentPayload && !retriedWithoutProject) {
+                logger.warn('[GoogleAPIService] Quota summary returned 403 with project ID, retrying without project ID');
+                currentPayload = {};
+                retriedWithoutProject = true;
+                continue;
+              }
             }
-            if (response.status >= 400 && response.status < 500 && response.status !== 429) {
-              return undefined;
-            }
+            if (response.status >= 400 && response.status < 500 && response.status !== 429) return undefined;
             break;
           }
 

@@ -1,28 +1,22 @@
-import axios, { AxiosInstance } from 'axios';
 import { isNumber } from 'lodash-es';
 import { QuotaData, LoadProjectResponse, QuotaApiResponse } from './types';
 import { logger } from '@/shared/logging/logger';
+import { buildUserAgent, resolveEffectiveUpstreamVersion } from '../server/request-user-agent';
+import { fetchWithGoTransport } from '../server/go-upstream-transport';
 
 // Constants
 const QUOTA_API_ENDPOINTS = [
-  'https://daily-cloudcode-pa.sandbox.googleapis.com/v1internal:fetchAvailableModels',
   'https://daily-cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels',
   'https://cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels',
+  'https://daily-cloudcode-pa.sandbox.googleapis.com/v1internal:fetchAvailableModels',
 ] as const;
-const CLOUD_CODE_BASE_URL = 'https://cloudcode-pa.googleapis.com';
-const USER_AGENT = 'antigravity/hub/2.33.0 (aidev_client; os_type=linux; arch=amd64)';
+const CLOUD_CODE_BASE_URL = 'https://daily-cloudcode-pa.googleapis.com';
 const QUOTA_FALLBACK_DELAY_MS = 1000;
 
 // Service Class
 export class QuotaService {
-  private static createClient(timeoutSecs: number = 15): AxiosInstance {
-    return axios.create({
-      timeout: timeoutSecs * 1000,
-      headers: {
-        'User-Agent': USER_AGENT,
-        'Content-Type': 'application/json',
-      },
-    });
+  private static getUserAgent(): string {
+    return buildUserAgent(resolveEffectiveUpstreamVersion());
   }
 
   /**
@@ -32,23 +26,22 @@ export class QuotaService {
     accessToken: string,
     email: string,
   ): Promise<[string | undefined, string | undefined]> {
-    const client = this.createClient();
     const meta = { metadata: { ideType: 'ANTIGRAVITY' } };
 
     try {
-      const res = await client.post<LoadProjectResponse>(
-        `${CLOUD_CODE_BASE_URL}/v1internal:loadCodeAssist`,
-        meta,
-        {
-          headers: {
-            Authorization: `Bearer ${accessToken}`,
-            'User-Agent': 'antigravity/windows/amd64',
-          },
+      const res = await fetchWithGoTransport(`${CLOUD_CODE_BASE_URL}/v1internal:loadCodeAssist`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          'User-Agent': this.getUserAgent(),
+          'Content-Type': 'application/json',
         },
-      );
+        body: JSON.stringify(meta),
+        signal: AbortSignal.timeout(15_000),
+      });
 
-      if (res.status >= 200 && res.status < 300) {
-        const data = res.data;
+      if (res.ok) {
+        const data = (await res.json()) as LoadProjectResponse;
         const projectId = data.cloudaicompanionProject;
 
         // Core logic: Preferentially get subscription ID from paid_tier
@@ -87,8 +80,6 @@ export class QuotaService {
     const [projectId, subscriptionTier] = await this.fetchProjectId(accessToken, email);
 
     const finalProjectId = projectId;
-
-    const client = this.createClient();
     const payload = finalProjectId ? { project: finalProjectId } : {};
     let lastError: Error | null = null;
 
@@ -102,36 +93,27 @@ export class QuotaService {
 
       while (true) {
         try {
-          const response = await client.post<QuotaApiResponse>(endpoint, currentPayload, {
+          const response = await fetchWithGoTransport(endpoint, {
+            method: 'POST',
             headers: {
               Authorization: `Bearer ${accessToken}`,
-              'User-Agent': USER_AGENT,
+              'User-Agent': this.getUserAgent(),
+              'Content-Type': 'application/json',
             },
+            body: JSON.stringify(currentPayload),
+            signal: AbortSignal.timeout(15_000),
           });
 
-          const quotaResponse = response.data;
-          const quotaData = this.toQuotaData(quotaResponse, subscriptionTier);
+          if (!response.ok) {
+            const status = response.status;
+            const responseBodyText = await response.text().catch(() => '');
 
-          if (endpointIndex > 0) {
-            logger.info(`Quota API fallback succeeded at endpoint #${endpointIndex + 1}`);
-          }
-
-          return { quotaData, projectId };
-        } catch (error: any) {
-          let shouldFallback = true;
-
-          if (axios.isAxiosError(error)) {
-            const status = error.response?.status;
-            let responseBodyText = '';
-            try {
-              responseBodyText = JSON.stringify(error.response?.data || '');
-            } catch {
-              responseBodyText = '[Unable to serialize response data]';
-            }
-
-            // ✅ Handle 403 Forbidden specifically - return immediately, do not retry
             if (status === 403) {
-              if (!retriedWithoutProject && 'project' in currentPayload) {
+              if (
+                !retriedWithoutProject &&
+                'project' in currentPayload &&
+                !/VALIDATION_REQUIRED|TOS_VIOLATION/i.test(responseBodyText)
+              ) {
                 logger.warn('Quota API returned 403 with project ID, retrying without project ID');
                 currentPayload = {};
                 retriedWithoutProject = true;
@@ -158,18 +140,31 @@ export class QuotaService {
 
             logger.warn(`Quota API returned ${status}: ${responseBodyText}`);
             lastError = new Error(`HTTP ${status} - ${responseBodyText}`);
-            shouldFallback = !isNumber(status);
-          } else {
-            logger.warn(`Quota API request failed at ${endpoint}: ${error.message}`);
-            lastError = error instanceof Error ? error : new Error(String(error));
+            if (hasNextEndpoint && !isNumber(status)) {
+              await this.waitBeforeNextQuotaEndpoint();
+              break;
+            }
+            throw lastError;
           }
 
-          if (hasNextEndpoint && shouldFallback) {
+          const quotaResponse = (await response.json()) as QuotaApiResponse;
+          const quotaData = this.toQuotaData(quotaResponse, subscriptionTier);
+
+          if (endpointIndex > 0) {
+            logger.info(`Quota API fallback succeeded at endpoint #${endpointIndex + 1}`);
+          }
+
+          return { quotaData, projectId };
+        } catch (error: any) {
+          logger.warn(`Quota API request failed at ${endpoint}: ${error.message}`);
+          lastError = error instanceof Error ? error : new Error(String(error));
+
+          if (hasNextEndpoint && !/^HTTP [1-5]\d{2}\b/.test(lastError.message)) {
             logger.warn(`Quota API request failed at ${endpoint}, falling back to next endpoint`);
             await this.waitBeforeNextQuotaEndpoint();
             break;
           } else {
-            throw lastError ?? new Error(`Quota query failed: ${error.message}`);
+            throw lastError;
           }
         }
       }

@@ -20,8 +20,15 @@ export function useAccessChecks(refresh: () => Promise<void>) {
     let completed = 0;
     let failures = 0;
     try {
-      for (const account of accounts) {
+      for (let i = 0; i < accounts.length; i++) {
+        const account = accounts[i];
         if (stop.current) break;
+        if (i > 0) {
+          const delayMs = 2500 + Math.floor(Math.random() * 2000);
+          setProgress(`Пауза перед проверкой ${i + 1} из ${accounts.length}: ${account.email}…`);
+          await new Promise((resolve) => window.setTimeout(resolve, delayMs));
+          if (stop.current) break;
+        }
         setCurrent(account.id);
         setProgress(`Проверка ${completed + 1} из ${accounts.length}: ${account.email}`);
         try {

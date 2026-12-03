@@ -7,6 +7,8 @@ import { CloudAccountRepo } from '@/modules/cloud-account/persistence/cloudHandl
 import { OAuthClientRegistryService } from '@/modules/cloud-account/services/OAuthClientRegistryService';
 import { GoogleAPIService } from '@/modules/cloud-account/services/GoogleAPIService';
 import { resetMasterKeyCacheForTesting } from '@/shared/security/encryption';
+import { classifyUpstreamFailure } from '@/modules/proxy-gateway/server/upstream-failure';
+import { evaluateRetryDecision } from '@/modules/proxy-gateway/server/upstream-retry-decision';
 import type { CloudAccount } from '@/modules/cloud-account/types';
 
 const ban = { error: { code: 403, status: 'PERMISSION_DENIED', message: 'Service has been disabled in this account for violation of terms of service' } };
@@ -234,5 +236,61 @@ describe('explicit account access checks', () => {
   it('does not accept an oversized response as successful generation', async () => {
     fetchMock.mockResolvedValueOnce(new Response(JSON.stringify({ candidates: [{ content: { parts: [{ text: 'x'.repeat(70000) }] } }] }), { status: 200 }));
     expect(await service.check(account.id)).toMatchObject({ outcome: 'inconclusive', reason: 'request_failed' });
+  });
+  it('classifies VALIDATION_REQUIRED with safe Google verification URL and applies temporary cooldown instead of ban', async () => {
+    reply(403, {
+      error: {
+        code: 403,
+        status: 'PERMISSION_DENIED',
+        message: 'Verify your account to continue.',
+        details: [
+          {
+            '@type': 'type.googleapis.com/google.rpc.ErrorInfo',
+            reason: 'VALIDATION_REQUIRED',
+            domain: 'cloudcode-pa.googleapis.com',
+            metadata: { validation_url: 'https://accounts.google.com/signin/continue?sarp=1' },
+          },
+        ],
+      },
+    });
+    const result = await service.check(account.id);
+    expect(result).toMatchObject({
+      outcome: 'inconclusive',
+      reason: 'validation_required',
+      evidence: {
+        stage: 'generation',
+        http_status: 403,
+        rule_id: 'google.account.validation-required',
+        validation_url: 'https://accounts.google.com/signin/continue?sarp=1',
+      },
+    });
+
+    const untrusted = classifyUpstreamFailure({
+      statusCode: 403,
+      headers: {},
+      errorText: JSON.stringify({
+        error: {
+          status: 'PERMISSION_DENIED',
+          details: [{ '@type': 'type.googleapis.com/google.rpc.ErrorInfo', reason: 'VALIDATION_REQUIRED', metadata: { validation_url: 'https://evil.example/phish' } }],
+        },
+      }),
+    });
+    expect(untrusted.ruleId).toBe('google.account.validation-required');
+    expect(untrusted.validationUrl).toBeUndefined();
+
+    const decision = evaluateRetryDecision({
+      evidence: untrusted,
+      attempt: 1,
+      maxAttempts: 5,
+      downstreamCommitted: false,
+      isReplaySafe: true,
+      ambiguityProbesUsed: 0,
+      projectCorrectionsUsed: 0,
+      hasAlternativeAccounts: true,
+    });
+    expect(decision).toEqual({
+      action: { kind: 'migrate-account', reason: 'permission-denied' },
+      healthEffect: { kind: 'rate-limited', isQuota: false },
+    });
   });
 });
