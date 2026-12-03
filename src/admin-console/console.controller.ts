@@ -14,6 +14,10 @@ export class ConsoleController {
     private readonly admin: AdminService, private readonly leases: AccountLeaseService,
     private readonly oauth: ConsoleOAuthService, private readonly sessions: ConsoleSessionService) {}
   @Get('accounts') listAccounts() { return this.accounts.list(); }
+  @Get('accounts/preferred') getPreferred() { return this.accounts.getPreferred(); }
+  @Put('accounts/preferred') setPreferred(@Body() body: unknown) { return this.accounts.setPreferred(body); }
+  @Delete('accounts/preferred') clearPreferred() { return this.accounts.clearPreferred(); }
+  @Post('accounts/sessions/repin') repinSession(@Body() body: unknown) { return this.accounts.repinSession(body); }
   @Post('accounts/check-access') checkAllAccess() { return this.accounts.checkAllAccess(); }
   @Post('accounts/:id/check-access') checkAccess(@Param('id') id: string) { return this.accounts.checkAccess(id); }
   @Post('accounts/import') importAccounts(@Body() body: unknown) { return this.accounts.import(body); }

@@ -125,6 +125,42 @@
   background: var(--failure-badge-bg);
   color: var(--failure-badge-text);
 }
+.agp-pinned {
+  background: color-mix(in srgb, var(--primary-color, #2563eb) 16%, transparent);
+  color: var(--primary-color, #2563eb);
+  font-weight: 600;
+}
+.agp-session-badge {
+  background: var(--bg-tertiary);
+  color: var(--text-secondary);
+}
+.agp-account-tags {
+  margin-top: 6px;
+}
+.agp-weekly-soon {
+  color: var(--failure-badge-text) !important;
+  font-weight: 500;
+}
+.agp-pin-banner {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 16px;
+  flex-wrap: wrap;
+}
+.agp-pin-summary {
+  display: grid;
+  gap: 8px;
+  flex: 1;
+  min-width: 240px;
+}
+.agp-sessions-panel {
+  margin-top: 16px;
+}
+.agp-session-select {
+  width: auto;
+  min-width: 180px;
+}
 .agp-main td {
   max-width: 420px;
   overflow-wrap: anywhere;

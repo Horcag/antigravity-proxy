@@ -7,9 +7,29 @@ const dataUrl = (code) => `data:text/javascript;base64,${Buffer.from(code).toStr
 const code = ts.transpileModule(fs.readFileSync(new URL('./quotaSummary.ts', import.meta.url), 'utf8'), {
   compilerOptions: { module: ts.ModuleKind.ESNext },
 }).outputText;
-const { summarizeAccountQuota, listDisplayQuotaModels } = await import(dataUrl(code));
+const {
+  summarizeAccountQuota,
+  listDisplayQuotaModels,
+  formatRemainingDuration,
+  compareAccountsByWeeklyReset,
+} = await import(dataUrl(code));
 
-test('summarizeAccountQuota formats 5h and weekly group quotas for Pro account with Argon and Hydrogen', () => {
+const NOW_MS = Date.parse('2026-11-18T04:13:20Z');
+
+test('formatRemainingDuration renders days, hours, minutes, and reset states cleanly', () => {
+  assert.equal(formatRemainingDuration('2026-11-20T09:13:20Z', NOW_MS), '2д 5ч');
+  assert.equal(formatRemainingDuration('2026-11-21T04:13:20Z', NOW_MS), '3д');
+  assert.equal(formatRemainingDuration('2026-11-18T18:33:20Z', NOW_MS), '14ч 20м');
+  assert.equal(formatRemainingDuration('2026-11-18T09:13:20Z', NOW_MS), '5ч');
+  assert.equal(formatRemainingDuration('2026-11-18T04:58:20Z', NOW_MS), '45м');
+  assert.equal(formatRemainingDuration('2026-11-18T04:13:50Z', NOW_MS), '<1м');
+  assert.equal(formatRemainingDuration('2026-11-18T04:13:20Z', NOW_MS), 'сброс');
+  assert.equal(formatRemainingDuration('2026-11-17T00:00:00Z', NOW_MS), 'сброс');
+  assert.equal(formatRemainingDuration('', NOW_MS), null);
+  assert.equal(formatRemainingDuration(null, NOW_MS), null);
+});
+
+test('summarizeAccountQuota formats 5h and weekly group quotas with remaining time for Pro account', () => {
   const quota = {
     subscription_tier: 'g1-pro-tier',
     models: {
@@ -47,18 +67,27 @@ test('summarizeAccountQuota formats 5h and weekly group quotas for Pro account w
     ],
   };
 
-  const summary = summarizeAccountQuota(quota);
+  const summary = summarizeAccountQuota(quota, NOW_MS);
   assert.equal(summary.tierLabel, 'g1-pro-tier · Argon + Hydrogen');
   assert.equal(summary.hasArgon, true);
   assert.equal(summary.hasHydrogen, true);
   assert.deepEqual(
     summary.groups.map((g) => g.compactText),
     [
-      'Gemini (Hydrogen / 3.8): 5ч 94% · Нед 98%',
-      'Gemini 4 Argon: Нед 70%',
-      'Claude / GPT: 5ч 100% · Нед 100%',
+      'Gemini (Hydrogen / 3.8): 5ч 94% · Нед 98% (2д 1ч)',
+      'Gemini 4 Argon: Нед 70% (5д 12ч)',
+      'Claude / GPT: 5ч 100% · Нед 100% (7д)',
     ],
   );
+  assert.deepEqual(summary.soonestWeeklyReset, {
+    groupId: 'gemini',
+    groupLabel: 'Gemini (Hydrogen / 3.8)',
+    percentage: 98,
+    resetTime: '2026-11-20T05:13:20Z',
+    resetMs: Date.parse('2026-11-20T05:13:20Z'),
+    remainingMs: Date.parse('2026-11-20T05:13:20Z') - NOW_MS,
+    remainingText: '2д 1ч',
+  });
 
   const modelIds = listDisplayQuotaModels(quota).map((m) => m.modelId);
   assert.deepEqual(modelIds, [
@@ -89,11 +118,11 @@ test('summarizeAccountQuota omits Argon row on standard accounts without Argon a
     ],
   };
 
-  const summary = summarizeAccountQuota(quota);
+  const summary = summarizeAccountQuota(quota, NOW_MS);
   assert.equal(summary.tierLabel, 'Standard');
   assert.equal(summary.hasArgon, false);
   assert.equal(summary.hasHydrogen, false);
-  assert.deepEqual(summary.groups.map((g) => g.compactText), ['Gemini (3.8 Flash): 5ч 100% · Нед 65%']);
+  assert.deepEqual(summary.groups.map((g) => g.compactText), ['Gemini (3.8 Flash): 5ч 100% · Нед 65% (3д 3ч)']);
 });
 
 test('summarizeAccountQuota highlights Neon alongside Argon and Hydrogen when present', () => {
@@ -121,9 +150,44 @@ test('summarizeAccountQuota highlights Neon alongside Argon and Hydrogen when pr
     ],
   };
 
-  const summary = summarizeAccountQuota(quota);
+  const summary = summarizeAccountQuota(quota, NOW_MS);
   assert.equal(summary.hasNeon, true);
   assert.equal(summary.tierLabel, 'Google AI Pro · Neon + Argon + Hydrogen');
-  assert.equal(summary.groups[0].compactText, 'Gemini (Neon / Hydrogen / 3.8): 5ч 95% · Нед 99%');
+  assert.equal(summary.groups[0].compactText, 'Gemini (Neon / Hydrogen / 3.8): 5ч 95% · Нед 99% (7д 21ч)');
   assert.equal(listDisplayQuotaModels(quota)[0].modelId, 'gemini-4-neon-high');
+});
+
+test('compareAccountsByWeeklyReset prioritizes active accounts with remaining weekly quota ending soonest', () => {
+  const makeAcc = (id, disabled, fraction, resetTime) => ({
+    id,
+    email: `${id}@example.test`,
+    disabled,
+    quota: resetTime
+      ? {
+          models: {},
+          quota_groups: [
+            {
+              display_name: 'Gemini Models',
+              buckets: [
+                { bucket_id: 'gemini-weekly', window: 'weekly', remaining_fraction: fraction, reset_time: resetTime },
+              ],
+            },
+          ],
+        }
+      : undefined,
+  });
+
+  const accounts = [
+    makeAcc('later', false, 0.9, '2026-11-23T04:13:20Z'),
+    makeAcc('disabled-soon', true, 0.8, '2026-11-18T06:00:00Z'),
+    makeAcc('empty-soon', false, 0, '2026-11-18T08:00:00Z'),
+    makeAcc('no-quota', false, 0, null),
+    makeAcc('burn-first', false, 0.45, '2026-11-18T18:13:20Z'),
+  ];
+
+  accounts.sort((a, b) => compareAccountsByWeeklyReset(a, b, NOW_MS));
+  assert.deepEqual(
+    accounts.map((a) => a.id),
+    ['burn-first', 'later', 'empty-soon', 'no-quota', 'disabled-soon'],
+  );
 });

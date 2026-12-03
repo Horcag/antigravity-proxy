@@ -3,6 +3,18 @@ import type { Account } from './types';
 export interface QuotaWindowInfo {
   percentage: number;
   resetTime: string;
+  resetMs: number | null;
+  remainingText: string | null;
+}
+
+export interface SoonestWeeklyReset {
+  groupId: QuotaGroupSummaryRow['id'];
+  groupLabel: string;
+  percentage: number;
+  resetTime: string;
+  resetMs: number;
+  remainingMs: number;
+  remainingText: string;
 }
 
 export interface QuotaGroupSummaryRow {
@@ -29,6 +41,45 @@ export interface AccountQuotaSummary {
   hasHydrogen: boolean;
   groups: QuotaGroupSummaryRow[];
   models: DisplayQuotaModelRow[];
+  soonestWeeklyReset: SoonestWeeklyReset | null;
+}
+
+const HOUR_MS = 3_600_000;
+const DAY_MS = 24 * HOUR_MS;
+const MINUTE_MS = 60_000;
+
+export function parseResetTimestampMs(value: string | number | null | undefined): number | null {
+  if (value === null || value === undefined || value === '') return null;
+  const ms = typeof value === 'number' ? (value < 1e12 ? value * 1000 : value) : Date.parse(value);
+  return Number.isFinite(ms) ? ms : null;
+}
+
+export function formatRemainingDuration(
+  resetTime: string | number | null | undefined,
+  nowMs = Date.now(),
+): string | null {
+  const resetMs = parseResetTimestampMs(resetTime);
+  if (resetMs === null) return null;
+  const diffMs = resetMs - nowMs;
+  if (diffMs <= 0) return 'сброс';
+  const days = Math.floor(diffMs / DAY_MS);
+  const hours = Math.floor((diffMs % DAY_MS) / HOUR_MS);
+  const minutes = Math.floor((diffMs % HOUR_MS) / MINUTE_MS);
+  if (days > 0) return hours > 0 ? `${days}д ${hours}ч` : `${days}д`;
+  if (hours > 0) return minutes > 0 ? `${hours}ч ${minutes}м` : `${hours}ч`;
+  if (minutes > 0) return `${minutes}м`;
+  return '<1м';
+}
+
+function buildWindowInfo(percentage: number, resetTime: string, nowMs: number): QuotaWindowInfo {
+  const normalizedReset = resetTime || '';
+  const resetMs = parseResetTimestampMs(normalizedReset);
+  return {
+    percentage,
+    resetTime: normalizedReset,
+    resetMs,
+    remainingText: resetMs === null ? null : formatRemainingDuration(resetMs, nowMs),
+  };
 }
 
 const HIDDEN_MODEL_PATTERNS = [
@@ -57,13 +108,14 @@ function classifyQuotaGroup(text: string): QuotaGroupSummaryRow['id'] | null {
 function findLowestModelWindow(
   models: NonNullable<Account['quota']>['models'],
   predicate: (modelId: string) => boolean,
+  nowMs: number,
 ): QuotaWindowInfo | null {
   let best: QuotaWindowInfo | null = null;
   for (const [modelId, info] of Object.entries(models)) {
     if (!predicate(modelId.toLowerCase()) || !Number.isFinite(info.percentage)) continue;
     const pct = Math.max(0, Math.min(100, Math.floor(info.percentage)));
     if (!best || pct < best.percentage || (pct === best.percentage && info.resetTime < best.resetTime)) {
-      best = { percentage: pct, resetTime: info.resetTime || '' };
+      best = buildWindowInfo(pct, info.resetTime || '', nowMs);
     }
   }
   return best;
@@ -72,8 +124,50 @@ function findLowestModelWindow(
 function formatCompactWindows(fiveHour: QuotaWindowInfo | null, weekly: QuotaWindowInfo | null): string {
   const parts: string[] = [];
   if (fiveHour) parts.push(`5ч ${fiveHour.percentage}%`);
-  if (weekly) parts.push(`Нед ${weekly.percentage}%`);
+  if (weekly) {
+    parts.push(
+      weekly.remainingText
+        ? `Нед ${weekly.percentage}% (${weekly.remainingText})`
+        : `Нед ${weekly.percentage}%`,
+    );
+  }
   return parts.join(' · ') || '—';
+}
+
+function findSoonestWeeklyReset(
+  groups: QuotaGroupSummaryRow[],
+  nowMs: number,
+): SoonestWeeklyReset | null {
+  const weeklyCandidates: SoonestWeeklyReset[] = [];
+  for (const group of groups) {
+    const weekly = group.weekly;
+    if (!weekly || weekly.resetMs === null) continue;
+    weeklyCandidates.push({
+      groupId: group.id,
+      groupLabel: group.label,
+      percentage: weekly.percentage,
+      resetTime: weekly.resetTime,
+      resetMs: weekly.resetMs,
+      remainingMs: Math.max(0, weekly.resetMs - nowMs),
+      remainingText: weekly.remainingText ?? 'сброс',
+    });
+  }
+  if (weeklyCandidates.length === 0) return null;
+
+  const rankCandidate = (item: SoonestWeeklyReset): number => {
+    const isFuture = item.resetMs > nowMs;
+    if (isFuture && item.percentage > 0) return 0;
+    if (isFuture) return 1;
+    return 2;
+  };
+
+  weeklyCandidates.sort(
+    (a, b) =>
+      rankCandidate(a) - rankCandidate(b) ||
+      a.resetMs - b.resetMs ||
+      b.percentage - a.percentage,
+  );
+  return weeklyCandidates[0] ?? null;
 }
 
 function buildGroupRow(
@@ -144,7 +238,10 @@ export function listDisplayQuotaModels(quota: Account['quota']): DisplayQuotaMod
     .sort((a, b) => rankModel(a.modelId) - rankModel(b.modelId) || a.modelId.localeCompare(b.modelId));
 }
 
-export function summarizeAccountQuota(quota: Account['quota']): AccountQuotaSummary | null {
+export function summarizeAccountQuota(
+  quota: Account['quota'],
+  nowMs = Date.now(),
+): AccountQuotaSummary | null {
   if (!quota) return null;
   const models = quota.models ?? {};
   const modelKeys = Object.keys(models).map((k) => k.toLowerCase());
@@ -166,10 +263,7 @@ export function summarizeAccountQuota(quota: Account['quota']): AccountQuotaSumm
     for (const bucket of group.buckets ?? []) {
       const bucketId = (bucket.bucket_id || '').toLowerCase();
       const win = (bucket.window || '').toLowerCase();
-      const info: QuotaWindowInfo = {
-        percentage: toPercentage(bucket.remaining_fraction),
-        resetTime: bucket.reset_time || '',
-      };
+      const info = buildWindowInfo(toPercentage(bucket.remaining_fraction), bucket.reset_time || '', nowMs);
 
       const pool = classifyQuotaGroup(bucketId) ?? classifyQuotaGroup(groupName);
       if (pool === 'argon') {
@@ -194,13 +288,14 @@ export function summarizeAccountQuota(quota: Account['quota']): AccountQuotaSumm
         !id.includes('image') &&
         !id.endsWith('-sonar') &&
         !id.startsWith('gemini-2.5-'),
+      nowMs,
     );
   }
   if (!argonWeekly && hasArgonModel) {
-    argonWeekly = findLowestModelWindow(models, (id) => id.startsWith('gemini-4-argon'));
+    argonWeekly = findLowestModelWindow(models, (id) => id.startsWith('gemini-4-argon'), nowMs);
   }
   if (!thirdParty5h && !thirdPartyWeekly) {
-    thirdParty5h = findLowestModelWindow(models, (id) => id.includes('claude') || id.includes('gpt'));
+    thirdParty5h = findLowestModelWindow(models, (id) => id.includes('claude') || id.includes('gpt'), nowMs);
   }
 
   const hasNeon = hasNeonModel;
@@ -238,5 +333,33 @@ export function summarizeAccountQuota(quota: Account['quota']): AccountQuotaSumm
     hasHydrogen,
     groups,
     models: listDisplayQuotaModels(quota),
+    soonestWeeklyReset: findSoonestWeeklyReset(groups, nowMs),
   };
+}
+
+export function compareAccountsByWeeklyReset(
+  left: Pick<Account, 'id' | 'email' | 'disabled' | 'quota'>,
+  right: Pick<Account, 'id' | 'email' | 'disabled' | 'quota'>,
+  nowMs = Date.now(),
+): number {
+  const rankAccount = (acc: Pick<Account, 'disabled' | 'quota'>) => {
+    const soonest = summarizeAccountQuota(acc.quota, nowMs)?.soonestWeeklyReset ?? null;
+    if (acc.disabled) return { tier: 3, resetMs: soonest?.resetMs ?? Number.MAX_SAFE_INTEGER, percentage: soonest?.percentage ?? -1 };
+    if (soonest && soonest.resetMs > nowMs && soonest.percentage > 0) {
+      return { tier: 0, resetMs: soonest.resetMs, percentage: soonest.percentage };
+    }
+    if (soonest && soonest.resetMs > nowMs) {
+      return { tier: 1, resetMs: soonest.resetMs, percentage: soonest.percentage };
+    }
+    return { tier: 2, resetMs: soonest?.resetMs ?? Number.MAX_SAFE_INTEGER, percentage: soonest?.percentage ?? -1 };
+  };
+
+  const a = rankAccount(left);
+  const b = rankAccount(right);
+  return (
+    a.tier - b.tier ||
+    a.resetMs - b.resetMs ||
+    b.percentage - a.percentage ||
+    (left.email || left.id).localeCompare(right.email || right.id)
+  );
 }

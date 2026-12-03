@@ -92,17 +92,60 @@ export class CloudAccountRepo {
       .pluck().get(hash) as string | undefined;
   }
 
+  private static nativeSessionIdentityHash(account: CloudAccount): string | null {
+    if (!account.id || !account.email?.trim() || !account.provider) return null;
+    return createHash('sha256')
+      .update(JSON.stringify([account.provider, account.email.trim().toLowerCase()]))
+      .digest('hex');
+  }
+
   /** Commit ownership before any conversation data can be sent, including a failed first attempt. */
   static claimNativeSession(sessionKey: string, account: CloudAccount): boolean {
-    if (!account.id || !account.email?.trim() || !account.provider || !account.token?.access_token) return false;
+    const identity = this.nativeSessionIdentityHash(account);
+    if (!identity || !account.token?.access_token) return false;
     const hash = createHash('sha256').update(sessionKey).digest('hex');
-    const identity = createHash('sha256').update(JSON.stringify([account.provider, account.email.trim().toLowerCase()])).digest('hex');
     const db = this.getDatabase();
     return db.transaction(() => {
       db.prepare('INSERT INTO native_session_pins VALUES (?, ?, ?) ON CONFLICT(session_hash) DO NOTHING')
         .run(hash, account.id, identity);
       return !!db.prepare('SELECT 1 FROM native_session_pins WHERE session_hash = ? AND account_id = ? AND identity_hash = ?')
         .get(hash, account.id, identity);
+    }).immediate();
+  }
+
+  static countNativeSessionPinsByAccount(): Map<string, number> {
+    const rows = this.getDatabase()
+      .prepare('SELECT account_id, COUNT(*) AS count FROM native_session_pins GROUP BY account_id')
+      .all() as Array<{ account_id: string; count: number }>;
+    const counts = new Map<string, number>();
+    for (const row of rows) {
+      counts.set(row.account_id, Number(row.count) || 0);
+    }
+    return counts;
+  }
+
+  static repinNativeSessions(account: CloudAccount): number {
+    const identity = this.nativeSessionIdentityHash(account);
+    if (!identity) return 0;
+    const db = this.getDatabase();
+    return db.transaction(() => {
+      const result = db
+        .prepare('UPDATE native_session_pins SET account_id = ?, identity_hash = ? WHERE account_id != ? OR identity_hash != ?')
+        .run(account.id, identity, account.id, identity);
+      return result.changes;
+    }).immediate();
+  }
+
+  static repinNativeSession(sessionKey: string, account: CloudAccount): boolean {
+    const identity = this.nativeSessionIdentityHash(account);
+    if (!identity || !sessionKey.trim()) return false;
+    const hash = createHash('sha256').update(sessionKey.trim()).digest('hex');
+    const db = this.getDatabase();
+    return db.transaction(() => {
+      db.prepare(
+        'INSERT INTO native_session_pins (session_hash, account_id, identity_hash) VALUES (?, ?, ?) ON CONFLICT(session_hash) DO UPDATE SET account_id = excluded.account_id, identity_hash = excluded.identity_hash',
+      ).run(hash, account.id, identity);
+      return true;
     }).immediate();
   }
 

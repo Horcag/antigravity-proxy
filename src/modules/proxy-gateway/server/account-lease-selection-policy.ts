@@ -1,3 +1,11 @@
+import {
+  countActiveSessionBindingsByAccount,
+  listActiveSessionBindings,
+  repinAllSessionBindings,
+  repinSingleSessionBinding,
+  type ActiveSessionSnapshot,
+} from './account-lease-session-admin';
+export type { ActiveSessionSnapshot };
 export type AccountLeaseSelectionMode = 'cache-first' | 'balance' | 'performance-first';
 export type AccountLeaseSelectionEntry<T> = [string, T];
 
@@ -96,23 +104,14 @@ export class AccountLeaseSelectionPolicy {
   private shadowComparisonCount = 0;
   private shadowMismatchCount = 0;
 
-  getShadowComparisonCount(): number {
-    return this.shadowComparisonCount;
-  }
-
-  isNoGoBlocked(): boolean {
-    return this.noGoBlocked;
-  }
-
-  getTableIncarnation(): number {
-    return this.tableIncarnation;
-  }
-
-  clearSessions(): void {
-    this.tableIncarnation++;
-    this.sessionBindings.clear();
-    this.cacheHintBindings.clear();
-  }
+  getShadowComparisonCount(): number { return this.shadowComparisonCount; }
+  isNoGoBlocked(): boolean { return this.noGoBlocked; }
+  getTableIncarnation(): number { return this.tableIncarnation; }
+  clearSessions(): void { this.tableIncarnation++; this.sessionBindings.clear(); this.cacheHintBindings.clear(); }
+  listActiveSessions(now = Date.now()): ActiveSessionSnapshot[] { return listActiveSessionBindings(this.sessionBindings, now); }
+  getActiveSessionCountsByAccount(now = Date.now()): Map<string, number> { return countActiveSessionBindingsByAccount(this.sessionBindings, now); }
+  repinAllSessions(targetAccountId: string, expiresAt: number, now = Date.now()): number { this.tableIncarnation++; return repinAllSessionBindings(this.sessionBindings, this.cacheHintBindings, targetAccountId, this.tableIncarnation, expiresAt, now); }
+  repinSession(sessionKey: string, targetAccountId: string, expiresAt: number, now = Date.now()): boolean { this.tableIncarnation++; return repinSingleSessionBinding(this.sessionBindings, this.cacheHintBindings, sessionKey, targetAccountId, this.tableIncarnation, expiresAt, now); }
 
   recordCacheHint(hintKey: string, accountId: string, ttlMs = 3600000): void {
     const now = Date.now();
@@ -487,9 +486,6 @@ export class AccountLeaseSelectionPolicy {
     request: AccountLeaseSelectionRequest<T>,
     now: number,
   ): Array<AccountLeaseSelectionEntry<T>> {
-
-
-
     const maxConcurrency = request.config.maxConcurrencyPerAccount ?? 8;
     return this.collectRateLimitEligibleTokens(allTokens, request).filter(([accountId]) => {
       const cooldownUntil = request.accountCooldowns.get(accountId);

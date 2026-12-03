@@ -406,20 +406,15 @@ export class AccountLeaseService implements OnModuleInit, OnModuleDestroy {
         }
       : undefined;
   }
-  clearAllSessions(): void {
-    this.selectionPolicy.clearSessions();
-  }
-  clearAllRateLimits(): void {
-    this.limitPolicy.clearAllRateLimits();
-  }
-  clearAllWorkReservationsForTesting(): void {
-    this.activeReservations.clear();
-    this.accountReservations.clear();
-  }
-  recordParityError(): void {
-    this.selectionPolicy.recordParityError(this.configPolicy.getSelectionConfig(), this.logger);
-  }
+  clearAllSessions(): void { this.selectionPolicy.clearSessions(); }
+  clearAllRateLimits(): void { this.limitPolicy.clearAllRateLimits(); }
+  clearAllWorkReservationsForTesting(): void { this.activeReservations.clear(); this.accountReservations.clear(); }
+  recordParityError(): void { this.selectionPolicy.recordParityError(this.configPolicy.getSelectionConfig(), this.logger); }
   setPreferredAccount(accountId?: string): void { this.configPolicy.setPreferredAccount(accountId); }
+  listActiveSessions(now = Date.now()) { return this.selectionPolicy.listActiveSessions(now); }
+  getActiveSessionCountsByAccount(now = Date.now()): Map<string, number> { return this.selectionPolicy.getActiveSessionCountsByAccount(now); }
+  repinAllSessions(targetAccountId: string, ttlMs?: number): number { return this.selectionPolicy.repinAllSessions(targetAccountId, Date.now() + (ttlMs ?? this.stickySessionTtlMs)); }
+  repinSession(sessionKey: string, targetAccountId: string, ttlMs?: number): boolean { return this.selectionPolicy.repinSession(sessionKey, targetAccountId, Date.now() + (ttlMs ?? this.stickySessionTtlMs)); }
   isRateLimited(accountIdOrEmail: string, model?: string): boolean { return this.limitPolicy.isRateLimited(accountIdOrEmail, model); }
   markAsRateLimited(accountIdOrEmail: string) { this.limitPolicy.markAsRateLimited(accountIdOrEmail); }
   markAsForbidden(accountIdOrEmail: string, reason?: string) {
