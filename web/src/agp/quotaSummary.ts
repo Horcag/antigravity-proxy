@@ -252,15 +252,12 @@ export function summarizeAccountQuota(
   const models = quota.models ?? {};
   const modelKeys = Object.keys(models).map((k) => k.toLowerCase());
   const hasNeonModel = modelKeys.some((k) => k.startsWith('gemini-4-neon') && !k.endsWith('-disabled'));
-  const hasArgonModel = modelKeys.some((k) => k.startsWith('gemini-4-argon') && !k.endsWith('-disabled'));
   const hasHydrogenModel = modelKeys.some(
     (k) => k.startsWith('gemini-4-hydrogen') && !k.endsWith('-sonar') && !k.endsWith('-disabled'),
   );
 
   let gemini5h: QuotaWindowInfo | null = null;
   let geminiWeekly: QuotaWindowInfo | null = null;
-  let argon5h: QuotaWindowInfo | null = null;
-  let argonWeekly: QuotaWindowInfo | null = null;
   let thirdParty5h: QuotaWindowInfo | null = null;
   let thirdPartyWeekly: QuotaWindowInfo | null = null;
 
@@ -273,8 +270,7 @@ export function summarizeAccountQuota(
 
       const pool = classifyQuotaGroup(bucketId) ?? classifyQuotaGroup(groupName);
       if (pool === 'argon') {
-        if (win === '5h') argon5h = info;
-        else argonWeekly = info;
+        continue;
       } else if (pool === 'third_party') {
         if (win === '5h') thirdParty5h = info;
         else if (win === 'weekly') thirdPartyWeekly = info;
@@ -297,15 +293,12 @@ export function summarizeAccountQuota(
       nowMs,
     );
   }
-  if (!argonWeekly && hasArgonModel) {
-    argonWeekly = findLowestModelWindow(models, (id) => id.startsWith('gemini-4-argon'), nowMs);
-  }
   if (!thirdParty5h && !thirdPartyWeekly) {
     thirdParty5h = findLowestModelWindow(models, (id) => id.includes('claude') || id.includes('gpt'), nowMs);
   }
 
   const hasNeon = hasNeonModel;
-  const hasArgon = Boolean(argonWeekly || argon5h || hasArgonModel);
+  const hasArgon = false;
   const hasHydrogen = hasHydrogenModel;
 
   const geminiLabel = hasNeon && hasHydrogen
@@ -324,12 +317,11 @@ export function summarizeAccountQuota(
 
   const groups = [
     buildGroupRow('gemini', geminiLabel, geminiModelsHint, gemini5h, geminiWeekly),
-    hasArgon ? buildGroupRow('argon', 'Gemini 4 Argon', 'Gemini 4 Argon (Low / Medium / High)', argon5h, argonWeekly) : null,
     buildGroupRow('third_party', 'Claude / GPT', claudeModelsHint, thirdParty5h, thirdPartyWeekly),
   ].filter((row): row is QuotaGroupSummaryRow => row !== null);
 
   const baseTier = quota.subscription_tier ?? 'Квота по группам';
-  const capabilityTags = [hasNeon ? 'Neon' : null, hasArgon ? 'Argon' : null, hasHydrogen ? 'Hydrogen' : null].filter(Boolean);
+  const capabilityTags = [hasNeon ? 'Neon' : null, hasHydrogen ? 'Hydrogen' : null].filter(Boolean);
   const tierLabel = capabilityTags.length > 0 ? `${baseTier} · ${capabilityTags.join(' + ')}` : baseTier;
 
   return {

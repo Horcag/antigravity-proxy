@@ -68,14 +68,13 @@ test('summarizeAccountQuota formats 5h and weekly group quotas with remaining ti
   };
 
   const summary = summarizeAccountQuota(quota, NOW_MS);
-  assert.equal(summary.tierLabel, 'g1-pro-tier · Argon + Hydrogen');
-  assert.equal(summary.hasArgon, true);
+  assert.equal(summary.tierLabel, 'g1-pro-tier · Hydrogen');
+  assert.equal(summary.hasArgon, false);
   assert.equal(summary.hasHydrogen, true);
   assert.deepEqual(
     summary.groups.map((g) => g.compactText),
     [
       'Gemini (Hydrogen / 3.8): 5ч 94% · Нед 98% (2д 1ч)',
-      'Gemini 4 Argon: Нед 70% (5д 12ч)',
       'Claude / GPT: 5ч 100% · Нед 100% (7д)',
     ],
   );
@@ -125,7 +124,7 @@ test('summarizeAccountQuota omits Argon row on standard accounts without Argon a
   assert.deepEqual(summary.groups.map((g) => g.compactText), ['Gemini (3.8 Flash): 5ч 100% · Нед 65% (3д 3ч)']);
 });
 
-test('summarizeAccountQuota highlights Neon alongside Argon and Hydrogen when present', () => {
+test('summarizeAccountQuota highlights Neon and Hydrogen while omitting removed Argon buckets', () => {
   const quota = {
     subscription_tier: 'Google AI Pro',
     models: {
@@ -152,7 +151,9 @@ test('summarizeAccountQuota highlights Neon alongside Argon and Hydrogen when pr
 
   const summary = summarizeAccountQuota(quota, NOW_MS);
   assert.equal(summary.hasNeon, true);
-  assert.equal(summary.tierLabel, 'Google AI Pro · Neon + Argon + Hydrogen');
+  assert.equal(summary.hasArgon, false);
+  assert.equal(summary.tierLabel, 'Google AI Pro · Neon + Hydrogen');
+  assert.deepEqual(summary.groups.map((g) => g.id), ['gemini']);
   assert.equal(summary.groups[0].compactText, 'Gemini (Neon / Hydrogen / 3.8): 5ч 95% · Нед 99% (7д 21ч)');
   assert.equal(listDisplayQuotaModels(quota)[0].modelId, 'gemini-4-neon-high');
 });

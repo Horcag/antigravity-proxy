@@ -36,7 +36,6 @@ const presetLabels: Array<[QuotaPreset, string]> = [
 const poolLabels: Array<[QuotaPoolFilter, string]> = [
   ['all', 'Все пулы'],
   ['gemini', 'Gemini'],
-  ['argon', 'Argon'],
   ['third_party', 'Claude / GPT'],
 ];
 
@@ -55,7 +54,8 @@ const paceLabelMap = {
 function buildAnalyticsQuery(params: URLSearchParams): string {
   const q = new URLSearchParams();
   q.set('preset', params.get('preset') ?? '7d');
-  q.set('pool', params.get('pool') ?? 'all');
+  const rawPool = params.get('pool') ?? 'all';
+  q.set('pool', rawPool === 'argon' ? 'all' : rawPool);
   q.set('window', params.get('window') ?? 'weekly');
   for (const key of ['from', 'toExclusive', 'accountId', 'projectId', 'model', 'tier', 'splitAt', 'idleGapMinutes', 'minDeltaPp']) {
     const val = params.get(key);
@@ -74,7 +74,8 @@ export function QuotaAnalytics() {
 
   const proMode = params.get('pro') === '1';
   const preset = (params.get('preset') ?? '7d') as QuotaPreset;
-  const pool = (params.get('pool') ?? 'all') as QuotaPoolFilter;
+  const rawPool = params.get('pool') ?? 'all';
+  const pool = (rawPool === 'argon' ? 'all' : rawPool) as QuotaPoolFilter;
   const win = (params.get('window') ?? 'weekly') as QuotaWindowKind;
   const queryString = useMemo(() => buildAnalyticsQuery(params), [params]);
 
