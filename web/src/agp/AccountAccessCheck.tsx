@@ -17,9 +17,11 @@ export function AccessCheckStatus({ result }: { result?: AccessCheck | null }) {
           : 'Результат не определён';
   const stageLabel = result.evidence.stage === 'live_traffic'
     ? 'живой трафик'
-    : result.evidence.stage === 'load_code_assist'
-      ? 'loadCodeAssist'
-      : 'генерация';
+    : result.evidence.stage === 'speech'
+      ? 'Speech-to-Text'
+      : result.evidence.stage === 'load_code_assist'
+        ? 'loadCodeAssist'
+        : 'генерация';
   const validationUrl = result.evidence.validation_url && result.evidence.validation_url.startsWith('https://')
     ? result.evidence.validation_url
     : undefined;
@@ -60,7 +62,7 @@ export function AccessCheckStatus({ result }: { result?: AccessCheck | null }) {
 
 export function AccessCheckProgress({ checks }: { checks: ReturnType<typeof useAccessChecks> }) {
   return <>
-    <p>Активные аккаунты подтверждаются пассивно из реального трафика (без лишних запросов) и при массовой проверке пропускаются. Ручная проверка для остальных делает короткий запрос генерации, так как только генерация достоверно выявляет TOS-бан. Включение аккаунта остаётся ручным.</p>
+    <p>Активные аккаунты подтверждаются пассивно из реального трафика (без лишних запросов) и при массовой проверке пропускаются. Ручная проверка использует handshake Speech-to-Text (BidiGenerateContent без текстовой генерации и расхода квоты). Включение аккаунта остаётся ручным.</p>
     <p role="status">{checks.progress}</p>
     <ErrorMessage error={checks.error} />
     {checks.busy && <Button variant="secondary" onClick={checks.cancel}>Остановить после текущего аккаунта</Button>}

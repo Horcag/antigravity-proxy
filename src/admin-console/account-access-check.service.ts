@@ -1,57 +1,32 @@
-import { randomInt, randomUUID } from 'node:crypto';
+import { randomInt } from 'node:crypto';
 import { NotFoundException } from '@nestjs/common';
 import type { CloudAccount } from '@/modules/cloud-account/types';
 import { accountAccessCheckIdentity, type AccountAccessCheck } from '@/modules/cloud-account/access-check';
 import { CloudAccountRepo } from '@/modules/cloud-account/persistence/cloudHandler';
 import { GoogleAPIService } from '@/modules/cloud-account/services/GoogleAPIService';
-import { GeminiClient } from '@/modules/proxy-gateway/server/clients/gemini.client';
-import { fetchWithGoTransport, runWithGoTransportKey } from '@/modules/proxy-gateway/server/go-upstream-transport';
-import { buildUserAgent, resolveEffectiveUpstreamVersion } from '@/modules/proxy-gateway/server/request-user-agent';
-import { classifyUpstreamFailure } from '@/modules/proxy-gateway/server/upstream-failure';
+import { runWithGoTransportKey } from '@/modules/proxy-gateway/server/go-upstream-transport';
+import { fetchNativeSpeechModels } from '@/modules/proxy-gateway/server/speech/native-speech-catalog';
+import { nativeSpeechProbeRunner, type probeNativeSpeechHandshake } from '@/modules/proxy-gateway/server/speech/native-speech-probe';
 
 type ProbeResult = Pick<AccountAccessCheck, 'outcome' | 'reason' | 'message' | 'evidence'>;
-const MAX_BODY_BYTES = 65536;
 const CHECK_TIMEOUT_MS = 24000;
 const FRESH_LIVE_ACCESS_MS = 30 * 60_000;
 
-function hasGeneratedText(payload: unknown): boolean {
-  if (!payload || typeof payload !== 'object') return false;
-  const record = payload as { response?: unknown; candidates?: unknown; error?: unknown };
-  if (record.error) return false;
-  if (record.response !== undefined) return hasGeneratedText(record.response);
-  return Array.isArray(record.candidates) && record.candidates.some((candidate: unknown) => {
-    if (!candidate || typeof candidate !== 'object') return false;
-    const content = (candidate as { content?: { role?: unknown; parts?: unknown } }).content;
-    if (content?.role !== undefined && content.role !== 'model') return false;
-    const parts = content?.parts;
-    return Array.isArray(parts) && parts.some((part: unknown) => Boolean(part && typeof part === 'object'
-      && typeof (part as { text?: unknown }).text === 'string' && (part as { thought?: unknown }).thought !== true && (part as { text: string }).text.trim()));
-  });
-}
-
-async function readBoundedBody(response: Response): Promise<string> {
-  const reader = response.body?.getReader();
-  if (!reader) return '';
-  const chunks: Uint8Array[] = [];
-  let size = 0;
-  try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      size += value.length;
-      if (size > MAX_BODY_BYTES) throw new Error('RESPONSE_TOO_LARGE');
-      chunks.push(value);
-    }
-    return Buffer.concat(chunks).toString('utf8');
-  } finally {
-    await reader.cancel().catch(() => undefined);
-    reader.releaseLock();
-  }
+export interface AccountAccessCheckDeps {
+  fetchSpeechModels?: typeof fetchNativeSpeechModels;
+  probeSpeech?: typeof probeNativeSpeechHandshake;
 }
 
 export class AccountAccessCheckService {
   private readonly pending = new Map<string, Promise<AccountAccessCheck>>();
   private batch?: Promise<{ results: AccountAccessCheck[] }>;
+  private readonly fetchSpeechModels: typeof fetchNativeSpeechModels;
+  private readonly probeSpeech: typeof probeNativeSpeechHandshake;
+
+  constructor(deps: AccountAccessCheckDeps = {}) {
+    this.fetchSpeechModels = deps.fetchSpeechModels ?? fetchNativeSpeechModels;
+    this.probeSpeech = deps.probeSpeech ?? ((options) => nativeSpeechProbeRunner.probe(options));
+  }
 
   check(id: string): Promise<AccountAccessCheck> {
     const pending = this.pending.get(id);
@@ -129,13 +104,8 @@ export class AccountAccessCheckService {
     const signal = AbortSignal.timeout(CHECK_TIMEOUT_MS);
     const proxyUrl = account.token.upstream_proxy_url || account.proxy_url;
     let token = account.token;
-    let stage: 'oauth' | 'generation' = 'oauth';
-    // Use the account's existing text model when known; no model/account fallback occurs.
-    const models = Object.keys(account.quota?.models ?? {})
-      .map((name) => account.quota?.model_forwarding_rules?.[name] || name)
-      .filter((name) => /^gemini.*flash/i.test(name) && !/image/i.test(name))
-      .sort((a, b) => Number(!/flash-lite/i.test(a)) - Number(!/flash-lite/i.test(b)) || b.localeCompare(a, 'en', { numeric: true }));
-    const model = models.includes('gemini-3.5-flash-lite') ? 'gemini-3.5-flash-lite' : models[0] ?? 'gemini-3.5-flash-lite';
+    let stage: 'oauth' | 'speech' = 'oauth';
+    let speechModel: string | undefined;
     try {
       const transportKey = `account:${account.id}`;
       const refresh = async () => {
@@ -151,59 +121,117 @@ export class AccountAccessCheckService {
         identity.value = accountAccessCheckIdentity({ ...account, token });
       };
       if (!token.access_token || token.expiry_timestamp <= Date.now() / 1000 + 30) await refresh();
-      const userAgent = buildUserAgent(resolveEffectiveUpstreamVersion());
-      const endpoint = new GeminiClient().getOrderedInternalBaseUrls()[0];
-      const generate = () => fetchWithGoTransport(`${endpoint}:generateContent`, {
-        method: 'POST', headers: { Authorization: `Bearer ${token.access_token}`, 'Content-Type': 'application/json', 'User-Agent': userAgent },
-        body: JSON.stringify({ requestId: randomUUID(), model, userAgent, requestType: 'agent',
-          ...(token.project_id ? { project: token.project_id } : {}), enabledCreditTypes: ['GOOGLE_ONE_AI'],
-          request: { contents: [{ role: 'user', parts: [{ text: 'Reply OK.' }] }], generationConfig: { maxOutputTokens: 16, temperature: 0 } } }),
-        signal, transportKey, proxyUrl, ...GoogleAPIService.getFetchOptions(proxyUrl),
+
+      stage = 'speech';
+      const loadModels = () => runWithGoTransportKey(transportKey, () =>
+        this.fetchSpeechModels(token.access_token, token.project_id, proxyUrl, signal),
+      );
+      let models: string[];
+      try {
+        models = await loadModels();
+      } catch (err) {
+        if (err instanceof Error && /HTTP 401\b/.test(err.message)) {
+          stage = 'oauth';
+          await refresh();
+          stage = 'speech';
+          models = await loadModels();
+        } else {
+          throw err;
+        }
+      }
+      speechModel = models[0];
+      if (!speechModel) {
+        return {
+          outcome: 'inconclusive',
+          reason: 'speech_model_unavailable',
+          message: 'Каталог моделей Speech-to-Text не вернул доступных моделей для этого аккаунта.',
+          evidence: { stage },
+        };
+      }
+
+      const runSpeechHandshake = () => this.probeSpeech({
+        accessToken: token.access_token,
+        model: speechModel!,
+        projectId: token.project_id,
+        upstreamProxyUrl: proxyUrl,
+        signal,
       });
-      stage = 'generation';
-      let response = await generate();
-      if (response.status === 401) {
-        await response.body?.cancel();
+
+      let outcome = await runSpeechHandshake();
+      if (outcome.kind === 'unauthenticated') {
         stage = 'oauth';
         await refresh();
-        stage = 'generation';
-        response = await generate();
+        stage = 'speech';
+        outcome = await runSpeechHandshake();
       }
-      const text = await readBoundedBody(response);
-      let payload: unknown;
-      try { payload = JSON.parse(text); } catch { /* Invalid success is inconclusive. */ }
-      if (response.ok && hasGeneratedText(payload)) return { outcome: 'working', reason: 'generation_succeeded', message: 'Генерация выбранной моделью прошла успешно. Состояние аккаунта сохранено.', evidence: { stage, model, http_status: response.status } };
-      const headers: Record<string, string> = {};
-      response.headers.forEach((value, key) => { headers[key] = value; });
-      const evidence = classifyUpstreamFailure({ statusCode: response.status, headers, errorText: text, modelName: model });
-      const banned = evidence.ruleId === 'google.tos.violation' && evidence.confidence === 'explicit';
-      const validationRequired = evidence.ruleId === 'google.account.validation-required';
-      const ineligible = evidence.ruleId === 'google.account.ineligible';
-      const reason = banned ? 'tos_violation'
-        : validationRequired ? 'validation_required'
-        : ineligible ? 'account_ineligible'
-        : response.ok && evidence.category === 'unknown' ? 'invalid_generation_response'
-        : evidence.category;
-      const message = banned
-        ? 'Google явно сообщает об ограничении аккаунта за нарушение условий использования.'
-        : validationRequired
-          ? 'Google требует подтвердить аккаунт (VALIDATION_REQUIRED). Это не перманентный бан: пройдите проверку Google по ссылке или войдите в этот аккаунт в браузере/IDE.'
-          : ineligible
-            ? `Аккаунт ограничен по типу или тарифу Google (${evidence.safeMessage}).`
-            : `Доступ к генерации не подтверждён. ${evidence.safeMessage}`;
+
+      if (outcome.kind === 'ready') {
+        return {
+          outcome: 'working',
+          reason: 'speech_handshake_succeeded',
+          message: 'Проверка через Speech-to-Text прошла успешно (без текстовой генерации и расхода квоты). Состояние аккаунта сохранено.',
+          evidence: { stage, model: speechModel, http_status: outcome.httpStatus },
+        };
+      }
+      if (outcome.kind === 'tos_violation') {
+        return {
+          outcome: 'banned',
+          reason: 'tos_violation',
+          message: 'Google явно сообщает об ограничении аккаунта за нарушение условий использования (Speech-to-Text).',
+          evidence: { stage, model: speechModel, http_status: 403, rule_id: 'google.tos.violation' },
+        };
+      }
+      if (outcome.kind === 'validation_required') {
+        return {
+          outcome: 'inconclusive',
+          reason: 'validation_required',
+          message: 'Google требует подтвердить аккаунт (VALIDATION_REQUIRED). Это не перманентный бан: пройдите проверку Google по ссылке или войдите в этот аккаунт в браузере/IDE.',
+          evidence: {
+            stage,
+            model: speechModel,
+            http_status: 403,
+            rule_id: 'google.account.validation-required',
+            ...(outcome.validationUrl ? { validation_url: outcome.validationUrl } : {}),
+          },
+        };
+      }
+      if (outcome.kind === 'scope_required') {
+        return {
+          outcome: 'inconclusive',
+          reason: 'speech_scope_required',
+          message: 'У OAuth-токена аккаунта нет разрешения aicode для Speech-to-Text.',
+          evidence: { stage, model: speechModel, http_status: 403 },
+        };
+      }
+      if (outcome.kind === 'unauthenticated') {
+        return {
+          outcome: 'inconclusive',
+          reason: 'authentication',
+          message: 'Google отклонил авторизацию OAuth при проверке Speech-to-Text.',
+          evidence: { stage, model: speechModel, http_status: 401 },
+        };
+      }
+      const reason = outcome.kind === 'grpc_error'
+        ? (outcome.grpcStatus === 8 ? 'quota' : outcome.grpcStatus === 7 ? 'permission-denied' : 'speech_grpc_error')
+        : outcome.kind === 'invalid_response'
+          ? 'invalid_speech_response'
+          : 'speech_http_error';
       return {
-        outcome: banned ? 'banned' : 'inconclusive',
+        outcome: 'inconclusive',
         reason,
-        message,
-        evidence: {
-          stage, model, http_status: response.status, rule_id: evidence.ruleId,
-          ...(evidence.validationUrl ? { validation_url: evidence.validationUrl } : {}),
-        },
+        message: 'Проверка Speech-to-Text не подтвердила доступ аккаунта. Состояние аккаунта сохранено.',
+        evidence: { stage, model: speechModel, http_status: outcome.httpStatus },
       };
     } catch (error) {
       const revoked = stage === 'oauth' && error instanceof Error && error.message === 'OAUTH_INVALID_GRANT';
-      return { outcome: 'inconclusive', reason: signal.aborted ? 'timeout' : revoked ? 'oauth_revoked' : stage === 'oauth' ? 'oauth_failed' : 'request_failed',
-        message: revoked ? 'Обновление OAuth отклонено (invalid_grant); проверить генерацию не удалось.' : 'Проверка не подтвердила доступ к генерации. Состояние аккаунта сохранено.', evidence: { stage, model } };
+      return {
+        outcome: 'inconclusive',
+        reason: signal.aborted ? 'timeout' : revoked ? 'oauth_revoked' : stage === 'oauth' ? 'oauth_failed' : 'request_failed',
+        message: revoked
+          ? 'Обновление OAuth отклонено (invalid_grant); проверить Speech-to-Text не удалось.'
+          : 'Проверка Speech-to-Text не подтвердила доступ аккаунта. Состояние аккаунта сохранено.',
+        evidence: { stage, ...(speechModel ? { model: speechModel } : {}) },
+      };
     }
   }
 }

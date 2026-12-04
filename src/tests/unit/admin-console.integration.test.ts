@@ -17,6 +17,7 @@ import { ConsoleConfigService } from '@/admin-console/console-config.service';
 import { AdminService } from '@/admin/admin.service';
 import { AccountLeaseService } from '@/modules/proxy-gateway/server/account-lease.service';
 import { GoogleAPIService } from '@/modules/cloud-account/services/GoogleAPIService';
+import { nativeSpeechProbeRunner } from '@/modules/proxy-gateway/server/speech/native-speech-probe';
 import { CloudAccountRepo } from '@/modules/cloud-account/persistence/cloudHandler';
 import { DEFAULT_PROXY_CONFIG } from '@/modules/config/types';
 import { getServerConfig, setServerConfig } from '@/server/server-config';
@@ -96,9 +97,10 @@ describe('console session and real temporary store management', () => {
     const imported = await fastify.inject({ method: 'POST', url: '/admin/console/accounts/import', headers: auth,
       payload: { email: 'access-check@example.test', refresh_token: 'private-refresh', access_token: 'private-access', expiry: new Date(Date.now() + 3600000).toISOString(), disabled: true } });
     const id = imported.json().accounts[0].id;
-    const fetchMock = vi.fn().mockImplementation(async () => new Response(JSON.stringify({ response: { candidates: [{ content: { parts: [{ text: 'OK' }] } }] } }), { status: 200 }));
+    const fetchMock = vi.fn().mockImplementation(async () => new Response(JSON.stringify({ audioTranscriptionModelIds: ['speech-1'] }), { status: 200 }));
     vi.stubGlobal('fetch', fetchMock);
     const options = vi.spyOn(GoogleAPIService, 'getFetchOptions').mockReturnValue({});
+    const speechProbe = vi.spyOn(nativeSpeechProbeRunner, 'probe').mockResolvedValue({ kind: 'ready', httpStatus: 200 });
     try {
       expect((await fastify.inject({ method: 'POST', url: `/admin/console/accounts/${id}/check-access`, headers })).statusCode).toBe(401);
       const single = await fastify.inject({ method: 'POST', url: `/admin/console/accounts/${id}/check-access`, headers: auth });
@@ -111,7 +113,7 @@ describe('console session and real temporary store management', () => {
       expect(list.json()[0]).toMatchObject({ disabled: true, access_check: { outcome: 'working', comparison: 'same' } });
       expect(list.body).not.toMatch(/private-access|private-refresh/);
       expect((await fastify.inject({ method: 'POST', url: '/admin/console/accounts/missing/check-access', headers: auth })).statusCode).toBe(404);
-    } finally { options.mockRestore(); vi.unstubAllGlobals(); }
+    } finally { speechProbe.mockRestore(); options.mockRestore(); vi.unstubAllGlobals(); }
   });
   it('validates complete import, protects known TOS records, and persists disable/enable with real reload', async () => {
     const auth = await login();
