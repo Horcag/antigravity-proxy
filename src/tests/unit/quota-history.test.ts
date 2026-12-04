@@ -52,10 +52,10 @@ describe('quota-history SQLite repository & migration', () => {
 
         // Initial insert: 2 buckets
         expect(store.quotaHistory.recordQuotaSnapshot('acc-1', quotaA, now)).toBe(2);
-        // Same values 10m later -> skipped inside the heartbeat interval.
-        expect(store.quotaHistory.recordQuotaSnapshot('acc-1', quotaA, now + 10 * 60_000)).toBe(0);
-        // The next scheduled observation is recorded before the freshness limit.
-        expect(store.quotaHistory.recordQuotaSnapshot('acc-1', quotaA, now + 20 * 60_000)).toBe(2);
+        // Same values 5m later -> skipped inside the 8m heartbeat interval.
+        expect(store.quotaHistory.recordQuotaSnapshot('acc-1', quotaA, now + 5 * 60_000)).toBe(0);
+        // Minimum scheduled jittered observation (11m later) is recorded before freshness can lapse.
+        expect(store.quotaHistory.recordQuotaSnapshot('acc-1', quotaA, now + 11 * 60_000)).toBe(2);
         // Drop immediately recorded even after 1m
         const quotaDrop = {
           ...quotaA,

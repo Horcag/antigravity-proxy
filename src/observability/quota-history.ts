@@ -5,8 +5,9 @@ import { safeLabel } from './metadata';
 import type { HourlyRollupRow, QuotaPoolId, QuotaSnapshotRow, QuotaWindowKind } from './quota-analytics-types';
 
 export const SNAPSHOT_RETENTION_DAYS = 90;
-// Leave room for a missed 10-minute collection before the 30-minute freshness limit.
-const SNAPSHOT_HEARTBEAT_MS = 15 * 60_000;
+// Stay below the minimum scheduled refresh interval (10m + 1-6m jitter) so idle
+// accounts record a heartbeat on every scheduled pass while rapid refreshes dedupe.
+const SNAPSHOT_HEARTBEAT_MS = 8 * 60_000;
 const PRUNE_THROTTLE_MS = 5 * 60_000;
 
 export interface ExtractedQuotaBucket {

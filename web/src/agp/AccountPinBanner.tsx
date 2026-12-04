@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import type { Account, PreferredAccountState } from './types';
-import { summarizeAccountQuota } from './quotaSummary';
+import { shortQuotaGroupLabel, summarizeAccountQuota } from './quotaSummary';
 import { formatSamaraDateTime } from './time';
 import { Button, Card, DataTable } from './shared';
 
@@ -59,9 +59,10 @@ export function AccountPinBanner({
                 {pinnedSummary?.soonestWeeklyReset && (
                   <span
                     className="agp-muted"
-                    title={`Сброс: ${formatSamaraDateTime(pinnedSummary.soonestWeeklyReset.resetTime)}`}
+                    title={`Ближайший сброс недели (${pinnedSummary.soonestWeeklyReset.groupLabel}): ${formatSamaraDateTime(pinnedSummary.soonestWeeklyReset.resetTime)}`}
                   >
-                    До сброса недели: <strong>{pinnedSummary.soonestWeeklyReset.remainingText}</strong> (
+                    До сброса недели ({shortQuotaGroupLabel(pinnedSummary.soonestWeeklyReset.groupId)}):{' '}
+                    <strong>{pinnedSummary.soonestWeeklyReset.remainingText}</strong> (
                     {pinnedSummary.soonestWeeklyReset.percentage}%)
                   </span>
                 )}

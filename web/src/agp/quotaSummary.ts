@@ -48,6 +48,12 @@ const HOUR_MS = 3_600_000;
 const DAY_MS = 24 * HOUR_MS;
 const MINUTE_MS = 60_000;
 
+export function shortQuotaGroupLabel(groupId: QuotaGroupSummaryRow['id']): string {
+  if (groupId === 'third_party') return 'Claude / GPT';
+  if (groupId === 'argon') return 'Argon';
+  return 'Gemini';
+}
+
 export function parseResetTimestampMs(value: string | number | null | undefined): number | null {
   if (value === null || value === undefined || value === '') return null;
   const ms = typeof value === 'number' ? (value < 1e12 ? value * 1000 : value) : Date.parse(value);

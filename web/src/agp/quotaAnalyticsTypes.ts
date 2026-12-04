@@ -165,6 +165,7 @@ export interface QuotaAnalyticsResponse {
     eligible_accounts: number;
     stale_accounts: number;
     nearest_reset_time: string | null;
+    nearest_reset_account_label?: string | null;
     pace_delta_pct: number | null;
     elapsed_window_pct: number | null;
     active_minutes: number;

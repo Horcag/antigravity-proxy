@@ -5,7 +5,7 @@ import { Modal } from '@/components/ui/Modal';
 import { consoleApi } from './api';
 import type { Account, PreferredAccountState } from './types';
 import { formatConsoleValue, formatSamaraDateTime } from './time';
-import { compareAccountsByWeeklyReset, summarizeAccountQuota } from './quotaSummary';
+import { compareAccountsByWeeklyReset, shortQuotaGroupLabel, summarizeAccountQuota } from './quotaSummary';
 import { AccessCheckProgress, AccessCheckStatus } from './AccountAccessCheck';
 import { AccountPinBanner } from './AccountPinBanner';
 import { useAccessChecks } from './useAccessChecks';
@@ -268,7 +268,7 @@ export function Accounts() {
                           className={urgentWeekly ? 'agp-weekly-soon' : undefined}
                           title={`Ближайший сброс недели (${soonest.groupLabel}): ${formatSamaraDateTime(soonest.resetTime)}`}
                         >
-                          До сброса недели: <strong>{soonest.remainingText}</strong> ({soonest.percentage}%)
+                          До сброса недели ({shortQuotaGroupLabel(soonest.groupId)}): <strong>{soonest.remainingText}</strong> ({soonest.percentage}%)
                         </small>
                       )}
                       {summary.groups.map((group) => (

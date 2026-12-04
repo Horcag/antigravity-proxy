@@ -85,6 +85,7 @@ describe('quota-analytics engine', () => {
     expect(report.summary).toMatchObject({
       api_usd: 0.90, pool_weekly_pct: 0, pool_account_equivalents: 0,
       eligible_accounts: 4, stale_accounts: 3, nearest_reset_time: new Date(T0 + 146 * H).toISOString(),
+      nearest_reset_account_label: 'active',
     });
     expect(report.timeline.at(-1)).toMatchObject({ pool_remaining_pct: 0, active_accounts_count: 1 });
     expect(report.resets).toEqual([]);
@@ -189,5 +190,65 @@ describe('quota-analytics engine', () => {
 
     expect(result.efficiency.verdict).toBe('insufficient_data');
     expect(result.summary.verdict).toBe('insufficient_data');
+  });
+
+  it('keeps 35m-old snapshots fresh, marks 60m-old snapshots stale, and picks earliest reset numerically with account label', () => {
+    const nowMs = T0 + 72 * H;
+    const min = 60_000;
+    const freshSnap: QuotaSnapshotRow = {
+      ...snap('idle-fresh', 72, 0.8, 100),
+      observed_ms: nowMs - 35 * min,
+      observed_at: new Date(nowMs - 35 * min).toISOString(),
+      // Earlier instant represented with a positive timezone offset (sorts AFTER 'Z' lexicographically!)
+      reset_time: '2026-11-22T06:00:00+04:00', // 02:00Z
+    };
+    const laterSnap: QuotaSnapshotRow = {
+      ...snap('later-acc', 72, 0.6, 100),
+      observed_ms: nowMs - 5 * min,
+      observed_at: new Date(nowMs - 5 * min).toISOString(),
+      reset_time: '2026-11-22T04:00:00Z', // 04:00Z (2h later than idle-fresh)
+    };
+    const staleSnap: QuotaSnapshotRow = {
+      ...snap('stale-acc', 72, 0.9, 100),
+      observed_ms: nowMs - 60 * min,
+      observed_at: new Date(nowMs - 60 * min).toISOString(),
+      reset_time: '2026-11-21T01:00:00Z',
+    };
+
+    const result = computeQuotaAnalytics({
+      nowMs,
+      fromMs: T0 + 70 * H,
+      toExclusiveMs: nowMs + 1,
+      baselineFromMs: T0 + 68 * H,
+      baselineToExclusiveMs: T0 + 70 * H,
+      preset: '24h',
+      pool: 'gemini',
+      window: 'weekly',
+      accountId: null,
+      projectId: null,
+      model: null,
+      tier: null,
+      splitAt: null,
+      idleGapMinutes: 5,
+      minDeltaPp: 0.5,
+      rawRetentionDays: 7,
+      snapshotRetentionDays: 90,
+      accounts: [
+        { id: 'idle-fresh', label: 'idle@example.com', subscription_tier: 'Google AI Pro', disabled: false },
+        { id: 'later-acc', label: 'later@example.com', subscription_tier: 'Google AI Pro', disabled: false },
+        { id: 'stale-acc', label: 'stale@example.com', subscription_tier: 'Google AI Pro', disabled: false },
+      ],
+      rawRequests: [],
+      baselineRawRequests: [],
+      hourlyRollups: [],
+      snapshots: [freshSnap, laterSnap, staleSnap],
+      pricing,
+    });
+
+    expect(result.summary.eligible_accounts).toBe(3);
+    expect(result.summary.stale_accounts).toBe(1);
+    expect(result.summary.pool_weekly_pct).toBe(70);
+    expect(result.summary.nearest_reset_time).toBe('2026-11-22T06:00:00+04:00');
+    expect(result.summary.nearest_reset_account_label).toBe('idle@example.com');
   });
 });

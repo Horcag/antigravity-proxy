@@ -285,7 +285,9 @@ export function QuotaAnalytics() {
 
         <Card>
           <div className={styles.provenanceRow}>
-            <span>Остаток пула ({win === '5h' ? '5ч' : 'Неделя'})</span>
+            <span>
+              Остаток пула ({poolLabels.find(([id]) => id === pool)?.[1] ?? 'Все пулы'} · {win === '5h' ? '5ч' : 'Неделя'})
+            </span>
             <span className={`${styles.tag} ${paceInfo.cls}`}>{paceInfo.text}</span>
           </div>
           <div className="agp-metric">{activePoolPct !== null && activePoolPct !== undefined ? `${activePoolPct}%` : 'Неизвестно'}</div>
@@ -300,7 +302,16 @@ export function QuotaAnalytics() {
           <div className={styles.kpiSub}>
             <span>
               5ч: {s?.pool_5h_pct == null ? '—' : `${s.pool_5h_pct}%`} · Нед: {s?.pool_weekly_pct == null ? '—' : `${s.pool_weekly_pct}%`}
-              {s?.nearest_reset_time && ` · Ближайший сброс: ${formatCountdownUntil(s.nearest_reset_time)}`}
+              {s?.nearest_reset_time && (
+                <>
+                  {' · '}
+                  <span
+                    title={`Ближайший сброс${s.nearest_reset_account_label ? ` (${s.nearest_reset_account_label})` : ''}: ${formatSamaraDateTime(s.nearest_reset_time)}`}
+                  >
+                    Ближайший сброс: {formatCountdownUntil(s.nearest_reset_time)}
+                  </span>
+                </>
+              )}
             </span>
             <span>
               {s?.pace_delta_pct !== null && s?.pace_delta_pct !== undefined
