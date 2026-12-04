@@ -60,7 +60,7 @@ export function AccessCheckStatus({ result }: { result?: AccessCheck | null }) {
 
 export function AccessCheckProgress({ checks }: { checks: ReturnType<typeof useAccessChecks> }) {
   return <>
-    <p>Проверка использует безопасный служебный запрос loadCodeAssist (без генерации и без расхода квоты). Активные аккаунты, уже подтверждённые реальным трафиком за последние 30 минут, при массовой проверке пропускаются. Включение аккаунта остаётся ручным.</p>
+    <p>Активные аккаунты подтверждаются пассивно из реального трафика (без лишних запросов) и при массовой проверке пропускаются. Ручная проверка для остальных делает короткий запрос генерации, так как только генерация достоверно выявляет TOS-бан. Включение аккаунта остаётся ручным.</p>
     <p role="status">{checks.progress}</p>
     <ErrorMessage error={checks.error} />
     {checks.busy && <Button variant="secondary" onClick={checks.cancel}>Остановить после текущего аккаунта</Button>}

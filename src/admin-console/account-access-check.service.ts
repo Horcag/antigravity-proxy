@@ -1,4 +1,4 @@
-import { randomInt } from 'node:crypto';
+import { randomInt, randomUUID } from 'node:crypto';
 import { NotFoundException } from '@nestjs/common';
 import type { CloudAccount } from '@/modules/cloud-account/types';
 import { accountAccessCheckIdentity, type AccountAccessCheck } from '@/modules/cloud-account/access-check';
@@ -14,100 +14,19 @@ const MAX_BODY_BYTES = 65536;
 const CHECK_TIMEOUT_MS = 24000;
 const FRESH_LIVE_ACCESS_MS = 30 * 60_000;
 
-interface LoadCodeAssistTier {
-  id?: string;
-  name?: string;
-}
-
-interface LoadCodeAssistIneligibleTier {
-  reasonCode?: string;
-  reasonMessage?: string;
-  validationUrl?: string;
-}
-
-interface LoadCodeAssistPayload {
-  cloudaicompanionProject?: unknown;
-  currentTier?: LoadCodeAssistTier;
-  paidTier?: LoadCodeAssistTier;
-  allowedTiers?: LoadCodeAssistTier[];
-  ineligibleTiers?: LoadCodeAssistIneligibleTier[];
-  error?: unknown;
-}
-
-function toSafeValidationUrl(raw: unknown): string | undefined {
-  if (typeof raw !== 'string') return undefined;
-  try {
-    const parsed = new URL(raw.trim());
-    if (parsed.protocol !== 'https:') return undefined;
-    if (!/(^|\.)google\.com$/i.test(parsed.hostname)) return undefined;
-    return parsed.toString();
-  } catch {
-    return undefined;
-  }
-}
-
-function classifyLoadCodeAssistOk(payload: unknown): ProbeResult | null {
-  if (!payload || typeof payload !== 'object') return null;
-  const record = payload as LoadCodeAssistPayload;
-  if (record.error) return null;
-
-  const ineligible = Array.isArray(record.ineligibleTiers) ? record.ineligibleTiers : [];
-  for (const tier of ineligible) {
-    const code = typeof tier?.reasonCode === 'string' ? tier.reasonCode.trim() : '';
-    const msg = typeof tier?.reasonMessage === 'string' ? tier.reasonMessage.trim() : '';
-    const combined = `${code} ${msg}`.toLowerCase();
-    if (/tos_violation|violation of terms of service/i.test(combined)) {
-      return {
-        outcome: 'banned',
-        reason: 'tos_violation',
-        message: 'Google сообщает об ограничении аккаунта за нарушение условий использования (loadCodeAssist).',
-        evidence: { stage: 'load_code_assist', http_status: 200, rule_id: 'google.tos.violation' },
-      };
-    }
-    if (/validation_required/i.test(combined)) {
-      const validationUrl = toSafeValidationUrl(tier?.validationUrl)
-        ?? toSafeValidationUrl(/https:\/\/[^\s"'<>]+/.exec(msg)?.[0]);
-      return {
-        outcome: 'inconclusive',
-        reason: 'validation_required',
-        message: 'Google требует подтвердить аккаунт (VALIDATION_REQUIRED). Это не перманентный бан: пройдите проверку Google по ссылке или войдите в этот аккаунт в браузере/IDE.',
-        evidence: {
-          stage: 'load_code_assist',
-          http_status: 200,
-          rule_id: 'google.account.validation-required',
-          ...(validationUrl ? { validation_url: validationUrl } : {}),
-        },
-      };
-    }
-  }
-
-  const hasActiveTier = Boolean(
-    (typeof record.cloudaicompanionProject === 'string' && record.cloudaicompanionProject.trim())
-    || (typeof record.paidTier?.id === 'string' && record.paidTier.id.trim())
-    || (typeof record.paidTier?.name === 'string' && record.paidTier.name.trim())
-    || (typeof record.currentTier?.id === 'string' && record.currentTier.id.trim())
-    || (typeof record.currentTier?.name === 'string' && record.currentTier.name.trim())
-    || (Array.isArray(record.allowedTiers) && record.allowedTiers.length > 0),
-  );
-
-  if (ineligible.length > 0 && !record.paidTier?.id && !record.paidTier?.name && !record.currentTier?.id && !record.currentTier?.name) {
-    const reasonCode = ineligible.map((t) => t?.reasonCode).find((v): v is string => typeof v === 'string' && v.trim().length > 0);
-    return {
-      outcome: 'inconclusive',
-      reason: 'account_ineligible',
-      message: `Аккаунт ограничен по типу или тарифу Google (${reasonCode || 'INELIGIBLE'}).`,
-      evidence: { stage: 'load_code_assist', http_status: 200, rule_id: 'google.account.ineligible' },
-    };
-  }
-
-  if (!hasActiveTier) return null;
-
-  return {
-    outcome: 'working',
-    reason: 'load_code_assist_succeeded',
-    message: 'Проверка через loadCodeAssist прошла без генерации (TOS и ограничений не обнаружено). Состояние аккаунта сохранено.',
-    evidence: { stage: 'load_code_assist', http_status: 200 },
-  };
+function hasGeneratedText(payload: unknown): boolean {
+  if (!payload || typeof payload !== 'object') return false;
+  const record = payload as { response?: unknown; candidates?: unknown; error?: unknown };
+  if (record.error) return false;
+  if (record.response !== undefined) return hasGeneratedText(record.response);
+  return Array.isArray(record.candidates) && record.candidates.some((candidate: unknown) => {
+    if (!candidate || typeof candidate !== 'object') return false;
+    const content = (candidate as { content?: { role?: unknown; parts?: unknown } }).content;
+    if (content?.role !== undefined && content.role !== 'model') return false;
+    const parts = content?.parts;
+    return Array.isArray(parts) && parts.some((part: unknown) => Boolean(part && typeof part === 'object'
+      && typeof (part as { text?: unknown }).text === 'string' && (part as { thought?: unknown }).thought !== true && (part as { text: string }).text.trim()));
+  });
 }
 
 async function readBoundedBody(response: Response): Promise<string> {
@@ -210,7 +129,13 @@ export class AccountAccessCheckService {
     const signal = AbortSignal.timeout(CHECK_TIMEOUT_MS);
     const proxyUrl = account.token.upstream_proxy_url || account.proxy_url;
     let token = account.token;
-    let stage: 'oauth' | 'load_code_assist' = 'oauth';
+    let stage: 'oauth' | 'generation' = 'oauth';
+    // Use the account's existing text model when known; no model/account fallback occurs.
+    const models = Object.keys(account.quota?.models ?? {})
+      .map((name) => account.quota?.model_forwarding_rules?.[name] || name)
+      .filter((name) => /^gemini.*flash/i.test(name) && !/image/i.test(name))
+      .sort((a, b) => Number(!/flash-lite/i.test(a)) - Number(!/flash-lite/i.test(b)) || b.localeCompare(a, 'en', { numeric: true }));
+    const model = models.includes('gemini-3.5-flash-lite') ? 'gemini-3.5-flash-lite' : models[0] ?? 'gemini-3.5-flash-lite';
     try {
       const transportKey = `account:${account.id}`;
       const refresh = async () => {
@@ -226,52 +151,38 @@ export class AccountAccessCheckService {
         identity.value = accountAccessCheckIdentity({ ...account, token });
       };
       if (!token.access_token || token.expiry_timestamp <= Date.now() / 1000 + 30) await refresh();
-      const discoveryVersion = resolveEffectiveUpstreamVersion();
-      const userAgent = buildUserAgent(discoveryVersion);
+      const userAgent = buildUserAgent(resolveEffectiveUpstreamVersion());
       const endpoint = new GeminiClient().getOrderedInternalBaseUrls()[0];
-      const probeLoadCodeAssist = () => fetchWithGoTransport(`${endpoint}:loadCodeAssist`, {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${token.access_token}`, 'Content-Type': 'application/json', 'User-Agent': userAgent },
-        body: JSON.stringify({
-          metadata: {
-            ideType: 'ANTIGRAVITY',
-            ideVersion: discoveryVersion,
-            ideName: 'antigravity',
-          },
-        }),
+      const generate = () => fetchWithGoTransport(`${endpoint}:generateContent`, {
+        method: 'POST', headers: { Authorization: `Bearer ${token.access_token}`, 'Content-Type': 'application/json', 'User-Agent': userAgent },
+        body: JSON.stringify({ requestId: randomUUID(), model, userAgent, requestType: 'agent',
+          ...(token.project_id ? { project: token.project_id } : {}), enabledCreditTypes: ['GOOGLE_ONE_AI'],
+          request: { contents: [{ role: 'user', parts: [{ text: 'Reply OK.' }] }], generationConfig: { maxOutputTokens: 16, temperature: 0 } } }),
         signal, transportKey, proxyUrl, ...GoogleAPIService.getFetchOptions(proxyUrl),
       });
-      stage = 'load_code_assist';
-      let response = await probeLoadCodeAssist();
+      stage = 'generation';
+      let response = await generate();
       if (response.status === 401) {
         await response.body?.cancel();
         stage = 'oauth';
         await refresh();
-        stage = 'load_code_assist';
-        response = await probeLoadCodeAssist();
+        stage = 'generation';
+        response = await generate();
       }
       const text = await readBoundedBody(response);
       let payload: unknown;
       try { payload = JSON.parse(text); } catch { /* Invalid success is inconclusive. */ }
-      if (response.ok) {
-        const okResult = classifyLoadCodeAssistOk(payload);
-        if (okResult) return okResult;
-        return {
-          outcome: 'inconclusive',
-          reason: 'invalid_access_response',
-          message: 'Ответ loadCodeAssist не содержит данных о доступе аккаунта. Состояние аккаунта сохранено.',
-          evidence: { stage, http_status: response.status },
-        };
-      }
+      if (response.ok && hasGeneratedText(payload)) return { outcome: 'working', reason: 'generation_succeeded', message: 'Генерация выбранной моделью прошла успешно. Состояние аккаунта сохранено.', evidence: { stage, model, http_status: response.status } };
       const headers: Record<string, string> = {};
       response.headers.forEach((value, key) => { headers[key] = value; });
-      const evidence = classifyUpstreamFailure({ statusCode: response.status, headers, errorText: text });
+      const evidence = classifyUpstreamFailure({ statusCode: response.status, headers, errorText: text, modelName: model });
       const banned = evidence.ruleId === 'google.tos.violation' && evidence.confidence === 'explicit';
       const validationRequired = evidence.ruleId === 'google.account.validation-required';
       const ineligible = evidence.ruleId === 'google.account.ineligible';
       const reason = banned ? 'tos_violation'
         : validationRequired ? 'validation_required'
         : ineligible ? 'account_ineligible'
+        : response.ok && evidence.category === 'unknown' ? 'invalid_generation_response'
         : evidence.category;
       const message = banned
         ? 'Google явно сообщает об ограничении аккаунта за нарушение условий использования.'
@@ -279,20 +190,20 @@ export class AccountAccessCheckService {
           ? 'Google требует подтвердить аккаунт (VALIDATION_REQUIRED). Это не перманентный бан: пройдите проверку Google по ссылке или войдите в этот аккаунт в браузере/IDE.'
           : ineligible
             ? `Аккаунт ограничен по типу или тарифу Google (${evidence.safeMessage}).`
-            : `Доступ аккаунта не подтверждён. ${evidence.safeMessage}`;
+            : `Доступ к генерации не подтверждён. ${evidence.safeMessage}`;
       return {
         outcome: banned ? 'banned' : 'inconclusive',
         reason,
         message,
         evidence: {
-          stage, http_status: response.status, rule_id: evidence.ruleId,
+          stage, model, http_status: response.status, rule_id: evidence.ruleId,
           ...(evidence.validationUrl ? { validation_url: evidence.validationUrl } : {}),
         },
       };
     } catch (error) {
       const revoked = stage === 'oauth' && error instanceof Error && error.message === 'OAUTH_INVALID_GRANT';
       return { outcome: 'inconclusive', reason: signal.aborted ? 'timeout' : revoked ? 'oauth_revoked' : stage === 'oauth' ? 'oauth_failed' : 'request_failed',
-        message: revoked ? 'Обновление OAuth отклонено (invalid_grant); проверить доступ не удалось.' : 'Проверка не подтвердила доступ аккаунта. Состояние аккаунта сохранено.', evidence: { stage } };
+        message: revoked ? 'Обновление OAuth отклонено (invalid_grant); проверить генерацию не удалось.' : 'Проверка не подтвердила доступ к генерации. Состояние аккаунта сохранено.', evidence: { stage, model } };
     }
   }
 }

@@ -96,7 +96,7 @@ describe('console session and real temporary store management', () => {
     const imported = await fastify.inject({ method: 'POST', url: '/admin/console/accounts/import', headers: auth,
       payload: { email: 'access-check@example.test', refresh_token: 'private-refresh', access_token: 'private-access', expiry: new Date(Date.now() + 3600000).toISOString(), disabled: true } });
     const id = imported.json().accounts[0].id;
-    const fetchMock = vi.fn().mockImplementation(async () => new Response(JSON.stringify({ cloudaicompanionProject: 'proj-1', currentTier: { id: 'g1-pro-tier' } }), { status: 200 }));
+    const fetchMock = vi.fn().mockImplementation(async () => new Response(JSON.stringify({ response: { candidates: [{ content: { parts: [{ text: 'OK' }] } }] } }), { status: 200 }));
     vi.stubGlobal('fetch', fetchMock);
     const options = vi.spyOn(GoogleAPIService, 'getFetchOptions').mockReturnValue({});
     try {
