@@ -1,5 +1,6 @@
 import { createRelayCompletionPromise, createNativeRelayEnd } from './native-relay-completion';
 import { observeAttemptStart, observeAccountOutcome, observeUpstreamStreamFailure, observeSessionKey, observeGrpcStatus } from '../../../observability/request-context';
+import { recordPassiveAccessCheckFailure, recordPassiveAccessCheckSuccess } from '../../../admin-console/passive-access-check';
 import { observedModelIdentifier } from '../../../observability/metadata';
 import http from 'node:http';
 import http2 from 'node:http2';
@@ -422,7 +423,10 @@ export class CloudCodeFailoverGateway {
         const handleFailureOutcome = async (
           failureEvidence: FailureEvidence, status: number, responseHeaders: http.IncomingHttpHeaders, responseBody?: Buffer,
         ): Promise<'continue' | 'terminal'> => {
-          if (account) observeAccountOutcome(account.id, sentModel, 'failure', undefined, status);
+          if (account) {
+            observeAccountOutcome(account.id, sentModel, 'failure', undefined, status);
+            recordPassiveAccessCheckFailure(account.id, effectiveModel || sentModel, failureEvidence);
+          }
           const hasAlternatives = resolveHasAlternativeAccounts(this.accountLeaseService, account, attemptedAccountIds, attempt, maxAttempts);
           const decision = evaluateRetryDecision({
             evidence: failureEvidence, attempt, maxAttempts, downstreamCommitted: responseCommitted,
@@ -832,7 +836,10 @@ export class CloudCodeFailoverGateway {
             return;
           }
           case 'VALIDATED_RESPONSE': {
-            if (account) observeAccountOutcome(account.id, sentModel, 'success', performance.now() - attemptStartedAt);
+            if (account) {
+              observeAccountOutcome(account.id, sentModel, 'success', performance.now() - attemptStartedAt);
+              recordPassiveAccessCheckSuccess(account.id, sentModel, attemptUrlPath);
+            }
             if (sessionKey && account) {
               if (isHintSessionKey(sessionKey)) {
                 if (typeof this.accountLeaseService?.recordCacheHint === 'function') {

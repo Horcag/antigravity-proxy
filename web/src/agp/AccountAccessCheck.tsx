@@ -6,11 +6,20 @@ import type { useAccessChecks } from './useAccessChecks';
 export function AccessCheckStatus({ result }: { result?: AccessCheck | null }) {
   if (!result) return <small>Доступ ещё не проверен</small>;
   const title = result.outcome === 'working'
-    ? result.comparison === 'restored' ? 'Доступ восстановлен' : 'Генерация работает'
+    ? result.comparison === 'restored'
+      ? 'Доступ восстановлен'
+      : result.evidence.stage === 'live_traffic'
+        ? 'Подтверждено живым трафиком'
+        : 'Доступ подтверждён'
     : result.outcome === 'banned' ? 'Блокировка подтверждена'
       : result.reason === 'validation_required' ? 'Требуется проверка Google'
         : result.reason === 'account_ineligible' ? 'Ограничение типа аккаунта'
           : 'Результат не определён';
+  const stageLabel = result.evidence.stage === 'live_traffic'
+    ? 'живой трафик'
+    : result.evidence.stage === 'load_code_assist'
+      ? 'loadCodeAssist'
+      : 'генерация';
   const validationUrl = result.evidence.validation_url && result.evidence.validation_url.startsWith('https://')
     ? result.evidence.validation_url
     : undefined;
@@ -20,10 +29,10 @@ export function AccessCheckStatus({ result }: { result?: AccessCheck | null }) {
       <small>Проверено: {formatSamaraDateTime(result.checked_at)}</small>
       <small>Длительность: {result.duration_ms === undefined ? 'не измерена' : `${result.duration_ms} мс`}</small>
       <small>{result.evidence.http_status !== undefined
-        ? `Ответ Google (генерация): HTTP ${result.evidence.http_status}`
+        ? `Ответ Google (${stageLabel}): HTTP ${result.evidence.http_status}`
         : result.evidence.stage === 'oauth'
-          ? 'Проверка остановилась на OAuth: ответ генерации не получен.'
-          : 'HTTP-ответ генерации не получен.'}</small>
+          ? 'Проверка остановилась на OAuth: ответ Google не получен.'
+          : 'HTTP-ответ Google не получен.'}</small>
       <small>{result.message}</small>
       {validationUrl && (
         <small>
@@ -51,7 +60,7 @@ export function AccessCheckStatus({ result }: { result?: AccessCheck | null }) {
 
 export function AccessCheckProgress({ checks }: { checks: ReturnType<typeof useAccessChecks> }) {
   return <>
-    <p>Проверка делает короткий запрос к модели от выбранного аккаунта, включая выключенные. Расходуется небольшая часть квоты. Результат относится к указанной модели и времени; включение аккаунта остаётся ручным.</p>
+    <p>Проверка использует безопасный служебный запрос loadCodeAssist (без генерации и без расхода квоты). Активные аккаунты, уже подтверждённые реальным трафиком за последние 30 минут, при массовой проверке пропускаются. Включение аккаунта остаётся ручным.</p>
     <p role="status">{checks.progress}</p>
     <ErrorMessage error={checks.error} />
     {checks.busy && <Button variant="secondary" onClick={checks.cancel}>Остановить после текущего аккаунта</Button>}

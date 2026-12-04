@@ -3,6 +3,11 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AccountAccessCheckService } from '@/admin-console/account-access-check.service';
+import {
+  recordPassiveAccessCheckFailure,
+  recordPassiveAccessCheckSuccess,
+  resetPassiveAccessCheckThrottleForTesting,
+} from '@/admin-console/passive-access-check';
 import { CloudAccountRepo } from '@/modules/cloud-account/persistence/cloudHandler';
 import { OAuthClientRegistryService } from '@/modules/cloud-account/services/OAuthClientRegistryService';
 import { GoogleAPIService } from '@/modules/cloud-account/services/GoogleAPIService';
@@ -12,7 +17,7 @@ import { evaluateRetryDecision } from '@/modules/proxy-gateway/server/upstream-r
 import type { CloudAccount } from '@/modules/cloud-account/types';
 
 const ban = { error: { code: 403, status: 'PERMISSION_DENIED', message: 'Service has been disabled in this account for violation of terms of service' } };
-const generated = { response: { candidates: [{ content: { parts: [{ text: 'OK' }] }, finishReason: 'STOP' }] } };
+const loadCodeAssistOk = { cloudaicompanionProject: 'proj-1', currentTier: { id: 'g1-pro-tier' } };
 
 describe('explicit account access checks', () => {
   let dir: string;
@@ -37,7 +42,7 @@ describe('explicit account access checks', () => {
     service = new AccountAccessCheckService();
   });
   afterEach(() => {
-    vi.restoreAllMocks(); vi.unstubAllGlobals(); CloudAccountRepo.close(); resetMasterKeyCacheForTesting();
+    vi.restoreAllMocks(); vi.unstubAllGlobals(); CloudAccountRepo.close(); resetMasterKeyCacheForTesting(); resetPassiveAccessCheckThrottleForTesting();
     process.env = env;
     fs.rmSync(dir, { recursive: true, force: true });
     expect(fs.existsSync(dir)).toBe(false);
@@ -45,19 +50,19 @@ describe('explicit account access checks', () => {
   function reply(status: number, body: unknown) {
     fetchMock.mockResolvedValueOnce(new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } }));
   }
-  it('checks disabled/review accounts directly and preserves state, quota and timestamps on restored generation', async () => {
-    reply(200, generated);
+  it('checks disabled/review accounts via zero-generation loadCodeAssist and preserves state, quota and timestamps', async () => {
+    reply(200, loadCodeAssistOk);
     const result = await service.check(account.id);
-    expect(result).toMatchObject({ outcome: 'working', comparison: 'restored', previous_reason: 'tos_violation', reason: 'generation_succeeded', evidence: { stage: 'generation', model: 'gemini-2.5-flash', http_status: 200 } });
+    expect(result).toMatchObject({ outcome: 'working', comparison: 'restored', previous_reason: 'tos_violation', reason: 'load_code_assist_succeeded', evidence: { stage: 'load_code_assist', http_status: 200 } });
     expect(await CloudAccountRepo.getAccount(account.id)).toEqual(account);
     expect(result.duration_ms).toEqual(expect.any(Number));
     expect(result.duration_ms).toBeGreaterThanOrEqual(0);
     expect(CloudAccountRepo.getAccessCheck(account.id)?.duration_ms).toBe(result.duration_ms);
     expect(fetchMock).toHaveBeenCalledTimes(1);
     const [url, request] = fetchMock.mock.calls[0];
-    expect(url).toBe('https://probe.example.test/v1internal:generateContent');
+    expect(url).toBe('https://probe.example.test/v1internal:loadCodeAssist');
     expect(request.headers.Authorization).toBe('Bearer secret-access');
-    expect(JSON.parse(request.body)).toMatchObject({ model: 'gemini-2.5-flash', project: 'private-project', request: { generationConfig: { maxOutputTokens: 16 } } });
+    expect(JSON.parse(request.body)).toMatchObject({ metadata: { ideType: 'ANTIGRAVITY', ideName: 'antigravity' } });
     expect(GoogleAPIService.getFetchOptions).toHaveBeenCalledWith('http://account-proxy.test');
     expect(JSON.stringify(result)).not.toMatch(/secret-|private-project|fixture@/);
   });
@@ -67,12 +72,12 @@ describe('explicit account access checks', () => {
     expect(first).toMatchObject({ outcome: 'banned', reason: 'tos_violation', comparison: 'same' });
     CloudAccountRepo.close(); service = new AccountAccessCheckService();
     expect(CloudAccountRepo.getAccessCheck(account.id)).toEqual(first);
-    reply(200, generated);
+    reply(200, loadCodeAssistOk);
     const restored = await service.check(account.id);
     expect(restored).toMatchObject({ comparison: 'restored', previous_checked_at: first.checked_at, previous_reason: 'tos_violation' });
-    reply(200, generated);
+    reply(200, loadCodeAssistOk);
     const same = await service.check(account.id);
-    expect(same).toMatchObject({ comparison: 'same', previous_reason: 'generation_succeeded', previous_checked_at: restored.checked_at });
+    expect(same).toMatchObject({ comparison: 'same', previous_reason: 'load_code_assist_succeeded', previous_checked_at: restored.checked_at });
     expect(JSON.stringify(same)).not.toContain('previous_result');
     await CloudAccountRepo.removeAccount(account.id);
     expect(CloudAccountRepo.getAccessCheck(account.id)).toBeNull();
@@ -82,11 +87,8 @@ describe('explicit account access checks', () => {
     [429, { error: { status: 'RESOURCE_EXHAUSTED' } }, 'quota'],
     [503, { error: { status: 'UNAVAILABLE' } }, 'transient'],
     [500, { error: { status: 'INTERNAL' } }, 'unknown'],
-    [404, { error: { message: 'model not found' } }, 'model-capability'],
-    [200, { response: { candidates: [{ content: { parts: [{ text: 'private reasoning', thought: true }] } }] } }, 'invalid_generation_response'],
-    [200, { candidates: [{ content: { role: 'user', parts: [{ text: 'echoed request' }] } }] }, 'invalid_generation_response'],
-    [200, {}, 'invalid_generation_response'],
-    [200, { response: { candidates: [{ content: { parts: [{ text: '' }] } }] } }, 'invalid_generation_response'],
+    [200, {}, 'invalid_access_response'],
+    [200, { error: { status: 'PERMISSION_DENIED' } }, 'invalid_access_response'],
   ])('keeps HTTP %s inconclusive rather than declaring a ban or restoration', async (status, body, reason) => {
     reply(status, body);
     const result = await service.check(account.id);
@@ -95,7 +97,7 @@ describe('explicit account access checks', () => {
   });
   it('rejects malformed JSON success and network errors without exposing upstream text', async () => {
     fetchMock.mockResolvedValueOnce(new Response('not-json secret-access', { status: 200 }));
-    expect(await service.check(account.id)).toMatchObject({ outcome: 'inconclusive', reason: 'invalid_generation_response' });
+    expect(await service.check(account.id)).toMatchObject({ outcome: 'inconclusive', reason: 'invalid_access_response' });
     fetchMock.mockRejectedValueOnce(new Error('network secret-refresh'));
     const result = await service.check(account.id);
     expect(result).toMatchObject({ outcome: 'inconclusive', reason: 'request_failed' });
@@ -139,7 +141,7 @@ describe('explicit account access checks', () => {
     await CloudAccountRepo.updateToken(account.id, { ...account.token, expiry_timestamp: 0 });
     const timeout = vi.spyOn(AbortSignal, 'timeout');
     const refresh = vi.spyOn(GoogleAPIService, 'refreshAccessToken').mockResolvedValue({ access_token: 'fresh-access', expires_in: 3600, token_type: 'Bearer' });
-    reply(200, generated);
+    reply(200, loadCodeAssistOk);
     expect(await service.check(account.id)).toMatchObject({ outcome: 'working' });
     expect(timeout).toHaveBeenCalledWith(24000);
     expect(fetchMock.mock.calls[0][1].signal).toBe(refresh.mock.calls[0][3]?.signal);
@@ -162,39 +164,74 @@ describe('explicit account access checks', () => {
     const batch = service.checkAll(); expect(service.checkAll()).toBe(batch);
     await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
     expect(duplicate).toBe(single);
-    reply(200, generated);
-    release(new Response(JSON.stringify(generated), { status: 200 }));
+    reply(200, loadCodeAssistOk);
+    release(new Response(JSON.stringify(loadCodeAssistOk), { status: 200 }));
     const [result, all] = await Promise.all([single, batch]);
     expect(all.results).toHaveLength(2); expect(all.results[0]).toEqual(result);
     expect(fetchMock).toHaveBeenCalledTimes(2);
   });
-  it('compares HTTP status, rule, stage and probe model before reporting the same error', async () => {
+  it('compares HTTP status, rule and stage before reporting the same error', async () => {
     reply(403, { error: { status: 'PERMISSION_DENIED' } });
     expect(await service.check(account.id)).toMatchObject({ reason: 'permission-denied', comparison: 'changed' });
     reply(403, { error: { status: 'PERMISSION_DENIED' } });
     expect(await service.check(account.id)).toMatchObject({ comparison: 'same' });
-    reply(200, { error: { status: 'PERMISSION_DENIED' } });
-    expect(await service.check(account.id)).toMatchObject({ reason: 'permission-denied', comparison: 'changed' });
-    await CloudAccountRepo.updateQuota(account.id, { models: { 'gemini-3.5-flash-lite': { percentage: 10, resetTime: '' } } });
-    reply(200, { error: { status: 'PERMISSION_DENIED' } });
-    expect(await service.check(account.id)).toMatchObject({ comparison: 'changed', evidence: { model: 'gemini-3.5-flash-lite' } });
+    reply(503, { error: { status: 'UNAVAILABLE' } });
+    expect(await service.check(account.id)).toMatchObject({ reason: 'transient', comparison: 'changed' });
   });
   it('reports restored after an inconclusive check against a stored explicit ban, then same on repeated success', async () => {
     reply(429, { error: { status: 'RESOURCE_EXHAUSTED' } });
     expect(await service.check(account.id)).toMatchObject({ outcome: 'inconclusive' });
-    reply(200, generated);
+    reply(200, loadCodeAssistOk);
     expect(await service.check(account.id)).toMatchObject({ outcome: 'working', comparison: 'restored' });
-    reply(200, generated);
+    reply(200, loadCodeAssistOk);
     expect(await service.check(account.id)).toMatchObject({ outcome: 'working', comparison: 'same' });
   });
-  it('chooses a stable native flash-lite model independently of catalog order and forwards known aliases', async () => {
-    const info = { percentage: 10, resetTime: '' };
-    await CloudAccountRepo.updateQuota(account.id, { models: { 'gemini-2.5-flash': info, 'gemini-3.5-flash-lite': info }, model_forwarding_rules: { 'gemini-2.5-flash': 'gemini-3.5-flash-lite' } });
-    reply(200, generated);
-    expect(await service.check(account.id)).toMatchObject({ evidence: { model: 'gemini-3.5-flash-lite' } });
-    await CloudAccountRepo.updateQuota(account.id, { models: { 'gemini-3.5-flash-lite': info, 'gemini-2.5-flash': info } });
-    reply(200, generated);
-    expect(await service.check(account.id)).toMatchObject({ comparison: 'same', evidence: { model: 'gemini-3.5-flash-lite' } });
+  it('detects TOS_VIOLATION and VALIDATION_REQUIRED in loadCodeAssist ineligibleTiers without generation', async () => {
+    reply(200, { ineligibleTiers: [{ reasonCode: 'TOS_VIOLATION' }] });
+    expect(await service.check(account.id)).toMatchObject({
+      outcome: 'banned',
+      reason: 'tos_violation',
+      evidence: { stage: 'load_code_assist', http_status: 200, rule_id: 'google.tos.violation' },
+    });
+    reply(200, {
+      ineligibleTiers: [{
+        reasonCode: 'VALIDATION_REQUIRED',
+        validationUrl: 'https://accounts.google.com/signin/continue?sarp=1',
+      }],
+    });
+    expect(await service.check(account.id)).toMatchObject({
+      outcome: 'inconclusive',
+      reason: 'validation_required',
+      evidence: {
+        stage: 'load_code_assist',
+        http_status: 200,
+        rule_id: 'google.account.validation-required',
+        validation_url: 'https://accounts.google.com/signin/continue?sarp=1',
+      },
+    });
+  });
+  it('records passive live-traffic working/ban outcomes and skips fresh live-confirmed active accounts in checkAll', async () => {
+    await CloudAccountRepo.addAccount({ ...account, id: 'active-live', email: 'active@example.test', is_active: true, status: 'active', status_reason: undefined });
+    recordPassiveAccessCheckSuccess('active-live', 'gemini-4-neon-medium', '/v1internal:streamGenerateContent');
+    await vi.waitFor(() => expect(CloudAccountRepo.getAccessCheck('active-live')).toMatchObject({
+      outcome: 'working',
+      reason: 'live_traffic_succeeded',
+      evidence: { stage: 'live_traffic', model: 'gemini-4-neon-medium', http_status: 200 },
+    }));
+
+    reply(200, loadCodeAssistOk);
+    const batch = await service.checkAll();
+    expect(batch.results).toHaveLength(2);
+    // Only the disabled account was probed; the active account confirmed by live traffic was skipped.
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    const tosEvidence = classifyUpstreamFailure({ statusCode: 403, headers: {}, errorText: JSON.stringify(ban) });
+    recordPassiveAccessCheckFailure('active-live', 'gemini-4-neon-medium', tosEvidence);
+    await vi.waitFor(() => expect(CloudAccountRepo.getAccessCheck('active-live')).toMatchObject({
+      outcome: 'banned',
+      reason: 'tos_violation',
+      evidence: { stage: 'live_traffic', http_status: 403, rule_id: 'google.tos.violation' },
+    }));
   });
   it('keeps preferred-client invalid_grant evidence after another client rejects the grant', async () => {
     await CloudAccountRepo.updateToken(account.id, { ...account.token, expiry_timestamp: 0 });
@@ -209,7 +246,7 @@ describe('explicit account access checks', () => {
     await CloudAccountRepo.updateToken(account.id, { ...legacyToken, expiry_timestamp: 0 });
     vi.spyOn(GoogleAPIService, 'refreshAccessToken').mockResolvedValue({ access_token: 'fresh-access', expires_in: 3600, token_type: 'Bearer', scope: 'openid', id_token: 'fresh-id', oauth_client_key: 'client-a' });
     vi.spyOn(GoogleAPIService, 'normalizeRefreshedOAuthClientKey').mockReturnValue('client-a');
-    reply(200, generated);
+    reply(200, loadCodeAssistOk);
     expect(await service.check(account.id)).toMatchObject({ outcome: 'working' });
     expect(CloudAccountRepo.getAccessCheck(account.id)).toMatchObject({ outcome: 'working' });
   });
@@ -224,17 +261,17 @@ describe('explicit account access checks', () => {
     expect(fetchMock).not.toHaveBeenCalled();
     expect(CloudAccountRepo.getAccessCheck(account.id)).toBeNull();
   });
-  it('does not persist obsolete generation success after account replacement', async () => {
+  it('does not persist obsolete access-check success after account replacement', async () => {
     fetchMock.mockImplementationOnce(async () => {
       await CloudAccountRepo.removeAccount(account.id);
       await CloudAccountRepo.addAccount({ ...account, token: { ...account.token, refresh_token: 'replacement-refresh' } });
-      return new Response(JSON.stringify(generated), { status: 200 });
+      return new Response(JSON.stringify(loadCodeAssistOk), { status: 200 });
     });
     expect(await service.check(account.id)).toMatchObject({ outcome: 'inconclusive', reason: 'account_changed' });
     expect(CloudAccountRepo.getAccessCheck(account.id)).toBeNull();
   });
-  it('does not accept an oversized response as successful generation', async () => {
-    fetchMock.mockResolvedValueOnce(new Response(JSON.stringify({ candidates: [{ content: { parts: [{ text: 'x'.repeat(70000) }] } }] }), { status: 200 }));
+  it('does not accept an oversized response as successful access check', async () => {
+    fetchMock.mockResolvedValueOnce(new Response(JSON.stringify({ cloudaicompanionProject: 'x'.repeat(70000) }), { status: 200 }));
     expect(await service.check(account.id)).toMatchObject({ outcome: 'inconclusive', reason: 'request_failed' });
   });
   it('classifies VALIDATION_REQUIRED with safe Google verification URL and applies temporary cooldown instead of ban', async () => {
@@ -258,7 +295,7 @@ describe('explicit account access checks', () => {
       outcome: 'inconclusive',
       reason: 'validation_required',
       evidence: {
-        stage: 'generation',
+        stage: 'load_code_assist',
         http_status: 403,
         rule_id: 'google.account.validation-required',
         validation_url: 'https://accounts.google.com/signin/continue?sarp=1',
