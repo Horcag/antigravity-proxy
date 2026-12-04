@@ -7,10 +7,26 @@ import { GoogleAPIService } from '@/modules/cloud-account/services/GoogleAPIServ
 import { runWithGoTransportKey } from '@/modules/proxy-gateway/server/go-upstream-transport';
 import { fetchNativeSpeechModels } from '@/modules/proxy-gateway/server/speech/native-speech-catalog';
 import { nativeSpeechProbeRunner, type probeNativeSpeechHandshake } from '@/modules/proxy-gateway/server/speech/native-speech-probe';
+import { getServerConfig } from '@/server/server-config';
+import { logger } from '@/shared/logging/logger';
 
 type ProbeResult = Pick<AccountAccessCheck, 'outcome' | 'reason' | 'message' | 'evidence'>;
 const CHECK_TIMEOUT_MS = 24000;
 const FRESH_LIVE_ACCESS_MS = 30 * 60_000;
+
+function resolveSpeechProxyUrl(account: CloudAccount): string | undefined {
+  const accountProxy = account.token.upstream_proxy_url || account.proxy_url;
+  if (accountProxy) return accountProxy;
+  const configured = getServerConfig()?.upstream_proxy;
+  if (configured?.enabled && configured.url) return configured.url;
+  return (
+    process.env.HTTPS_PROXY?.trim()
+    || process.env.https_proxy?.trim()
+    || process.env.HTTP_PROXY?.trim()
+    || process.env.http_proxy?.trim()
+    || undefined
+  );
+}
 
 export interface AccountAccessCheckDeps {
   fetchSpeechModels?: typeof fetchNativeSpeechModels;
@@ -103,6 +119,7 @@ export class AccountAccessCheckService {
     if (account.provider !== 'google') return { outcome: 'inconclusive', reason: 'unsupported_provider', message: 'Проверка доступа поддерживает только аккаунты Google.', evidence: { stage: 'configuration' } };
     const signal = AbortSignal.timeout(CHECK_TIMEOUT_MS);
     const proxyUrl = account.token.upstream_proxy_url || account.proxy_url;
+    const speechProxyUrl = resolveSpeechProxyUrl(account);
     let token = account.token;
     let stage: 'oauth' | 'speech' = 'oauth';
     let speechModel: string | undefined;
@@ -124,7 +141,7 @@ export class AccountAccessCheckService {
 
       stage = 'speech';
       const loadModels = () => runWithGoTransportKey(transportKey, () =>
-        this.fetchSpeechModels(token.access_token, token.project_id, proxyUrl, signal),
+        this.fetchSpeechModels(token.access_token, token.project_id, speechProxyUrl, signal),
       );
       let models: string[];
       try {
@@ -149,11 +166,13 @@ export class AccountAccessCheckService {
         };
       }
 
+      // CloudCode's companion project is not a consumer speech billing project.
+      const speechProjectId = token.is_gcp_tos ? token.project_id : undefined;
       const runSpeechHandshake = () => this.probeSpeech({
         accessToken: token.access_token,
         model: speechModel!,
-        projectId: token.project_id,
-        upstreamProxyUrl: proxyUrl,
+        projectId: speechProjectId,
+        upstreamProxyUrl: speechProxyUrl,
         signal,
       });
 
@@ -216,14 +235,27 @@ export class AccountAccessCheckService {
         : outcome.kind === 'invalid_response'
           ? 'invalid_speech_response'
           : 'speech_http_error';
+      const detail = outcome.kind === 'grpc_error'
+        ? ` (gRPC ${outcome.grpcStatus})`
+        : outcome.kind === 'http_error'
+          ? ` (HTTP ${outcome.httpStatus})`
+          : '';
+      logger.warn(
+        `[AccountAccessCheck] Speech probe inconclusive: account=${account.id.slice(0, 8)} kind=${outcome.kind} http=${outcome.httpStatus} grpc=${'grpcStatus' in outcome ? outcome.grpcStatus : 'none'}`,
+      );
       return {
         outcome: 'inconclusive',
         reason,
-        message: 'Проверка Speech-to-Text не подтвердила доступ аккаунта. Состояние аккаунта сохранено.',
+        message: `Проверка Speech-to-Text не подтвердила доступ аккаунта${detail}. Состояние аккаунта сохранено.`,
         evidence: { stage, model: speechModel, http_status: outcome.httpStatus },
       };
     } catch (error) {
       const revoked = stage === 'oauth' && error instanceof Error && error.message === 'OAUTH_INVALID_GRANT';
+      if (!revoked) {
+        logger.warn(
+          `[AccountAccessCheck] Speech probe threw: account=${account.id.slice(0, 8)} stage=${stage} aborted=${signal.aborted} error=${error instanceof Error ? error.name : 'unknown'}`,
+        );
+      }
       return {
         outcome: 'inconclusive',
         reason: signal.aborted ? 'timeout' : revoked ? 'oauth_revoked' : stage === 'oauth' ? 'oauth_failed' : 'request_failed',

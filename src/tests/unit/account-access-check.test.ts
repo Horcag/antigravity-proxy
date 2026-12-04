@@ -105,11 +105,20 @@ describe('explicit account access checks (Speech-to-Text handshake + passive liv
     expect(probeSpeech).toHaveBeenCalledWith({
       accessToken: 'secret-access',
       model: 'speech-model-1',
-      projectId: 'private-project',
+      projectId: undefined,
       upstreamProxyUrl: 'http://account-proxy.test',
       signal: expect.any(AbortSignal),
     });
     expect(JSON.stringify(result)).not.toMatch(/secret-|private-project|fixture@/);
+  });
+
+  it('passes x-goog-user-project only when is_gcp_tos is true', async () => {
+    await CloudAccountRepo.updateToken(account.id, { ...account.token, is_gcp_tos: true });
+    replySpeech({ kind: 'ready', httpStatus: 200 });
+    expect(await service.check(account.id)).toMatchObject({ outcome: 'working' });
+    expect(probeSpeech).toHaveBeenCalledWith(expect.objectContaining({
+      projectId: 'private-project',
+    }));
   });
 
   it('persists bounded last result and prior comparison across database/service restart', async () => {

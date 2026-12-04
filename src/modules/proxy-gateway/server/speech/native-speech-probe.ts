@@ -113,7 +113,7 @@ export async function probeNativeSpeechHandshake(
         finish({ kind: 'scope_required', httpStatus: 403, grpcStatus, message });
         return;
       }
-      if (grpcStatus === 7 && /disabled.*violation.*terms of service|tos_violation/i.test(message)) {
+      if (grpcStatus === 7 && /disabled.*violation.*terms of service|violation of terms of service|tos_violation/i.test(message)) {
         finish({ kind: 'tos_violation', httpStatus: 403, grpcStatus, message });
         return;
       }
