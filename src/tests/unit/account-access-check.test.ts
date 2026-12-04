@@ -142,7 +142,6 @@ describe('explicit account access checks (Speech-to-Text handshake + passive liv
   });
 
   it.each<[SpeechHandshakeProbeOutcome, string]>([
-    [{ kind: 'scope_required', httpStatus: 403, grpcStatus: 7, message: 'insufficient scope' }, 'speech_scope_required'],
     [{ kind: 'grpc_error', httpStatus: 403, grpcStatus: 7, message: 'forbidden' }, 'permission-denied'],
     [{ kind: 'grpc_error', httpStatus: 429, grpcStatus: 8, message: 'resource exhausted' }, 'quota'],
     [{ kind: 'grpc_error', httpStatus: 502, grpcStatus: 14, message: 'unavailable' }, 'speech_grpc_error'],
@@ -155,10 +154,37 @@ describe('explicit account access checks (Speech-to-Text handshake + passive liv
     expect(await CloudAccountRepo.getAccount(account.id)).toEqual(account);
   });
 
-  it('reports speech_model_unavailable when catalog returns no audioTranscriptionModelIds', async () => {
+  it('falls back to generateContent when OAuth token lacks aicode scope and detects working or tos_violation', async () => {
+    process.env.PROXY_INTERNAL_BASE_URLS = 'https://probe.example.test/v1internal';
+    replySpeech({ kind: 'scope_required', httpStatus: 403, grpcStatus: 7, message: 'ACCESS_TOKEN_SCOPE_INSUFFICIENT' });
+    replyFetch(403, ban);
+    const bannedResult = await service.check(account.id);
+    expect(bannedResult).toMatchObject({
+      outcome: 'banned',
+      reason: 'tos_violation',
+      evidence: { stage: 'generation', model: 'gemini-2.5-flash', http_status: 403, rule_id: 'google.tos.violation' },
+    });
+
+    replySpeech({ kind: 'scope_required', httpStatus: 403, grpcStatus: 7, message: 'ACCESS_TOKEN_SCOPE_INSUFFICIENT' });
+    replyFetch(200, { response: { candidates: [{ content: { parts: [{ text: 'OK' }] } }] } });
+    const okResult = await service.check(account.id);
+    expect(okResult).toMatchObject({
+      outcome: 'working',
+      reason: 'generation_succeeded',
+      evidence: { stage: 'generation', model: 'gemini-2.5-flash', http_status: 200 },
+    });
+  });
+
+  it('falls back to generateContent when catalog returns no audioTranscriptionModelIds', async () => {
+    process.env.PROXY_INTERNAL_BASE_URLS = 'https://probe.example.test/v1internal';
     fetchSpeechModels.mockResolvedValueOnce([]);
+    replyFetch(200, { response: { candidates: [{ content: { parts: [{ text: 'OK' }] } }] } });
     const result = await service.check(account.id);
-    expect(result).toMatchObject({ outcome: 'inconclusive', reason: 'speech_model_unavailable', evidence: { stage: 'speech' } });
+    expect(result).toMatchObject({
+      outcome: 'working',
+      reason: 'generation_succeeded',
+      evidence: { stage: 'generation', model: 'gemini-2.5-flash', http_status: 200 },
+    });
     expect(probeSpeech).not.toHaveBeenCalled();
   });
 
