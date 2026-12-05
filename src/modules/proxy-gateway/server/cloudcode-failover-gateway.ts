@@ -112,7 +112,7 @@ export class CloudCodeFailoverGateway {
         }));
       return;
     }
-    const targetHost = parsedAuthority.hostname;
+    const targetHost = parsedAuthority.hostname; this.accountLeaseService?.observeNativeClientIdentity?.(req.headers.authorization);
     if (isNativeControlPlaneRequest(method, urlPath)) {
       receiptOwner.expectDownstreamCommit('validated_response');
       const leases = this.accountLeaseService;
@@ -228,7 +228,7 @@ export class CloudCodeFailoverGateway {
       }
       return;
     }
-    const parsedBody = preflight.parsedBody || null;
+    const parsedBody = preflight.parsedBody || null; if (parsedBody?.project) this.accountLeaseService?.observeNativeClientIdentity?.(req.headers.authorization, parsedBody.project);
     const requestedModel = extractModelName(urlPath, parsedBody);
     const sentModel = observedModelIdentifier(requestedModel);
     observeNativeModel(req, sentModel);

@@ -172,9 +172,14 @@ function SettingsForm({
             value={draft.scheduling_mode}
             onChange={(e) => setDraft({ ...draft, scheduling_mode: e.target.value })}
           >
-            {['cache-first', 'balance', 'performance-first'].map((mode) => (
+            {[
+              ['earliest-reset', 'earliest-reset — сначала ближайший сброс квоты (EDF)'],
+              ['cache-first', 'cache-first — минимум нагрузки и максимум квоты'],
+              ['balance', 'balance — равномерный round-robin'],
+              ['performance-first', 'performance-first — максимум скорости и остатка квоты'],
+            ].map(([mode, label]) => (
               <option key={mode} value={mode}>
-                {mode}
+                {label}
               </option>
             ))}
           </select>

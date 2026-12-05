@@ -6,7 +6,7 @@ import {
   type ActiveSessionSnapshot,
 } from './account-lease-session-admin';
 export type { ActiveSessionSnapshot };
-export type AccountLeaseSelectionMode = 'cache-first' | 'balance' | 'performance-first';
+export type AccountLeaseSelectionMode = 'cache-first' | 'balance' | 'performance-first' | 'earliest-reset';
 export type AccountLeaseSelectionEntry<T> = [string, T];
 
 export interface AccountLeaseRateLimitReader {
@@ -75,6 +75,7 @@ export interface AccountLeaseSelectionRequest<T> {
   model?: string;
   getEffectiveModelForAccount?: (accountId: string) => string | undefined;
   getPerformanceScore?: (accountId: string, effectiveModel: string | undefined) => number;
+  pickEarliestResetCandidate?: (candidates: Array<AccountLeaseSelectionEntry<T>>, getActiveSessions: (accountId: string) => number) => AccountLeaseSelectionEntry<T> | null;
   getInFlightCount?: (accountId: string) => number;
   now: number;
   accountCooldowns: Map<string, number>;
@@ -765,20 +766,13 @@ export class AccountLeaseSelectionPolicy {
     request: AccountLeaseSelectionRequest<T>,
   ): Promise<AccountLeaseSelectionEntry<T> | null> {
     const availableTokens = this.collectEligibleTokens(request.allTokens, request, request.now);
-    const stickyToken = this.findStickySessionToken(
-      availableTokens,
-      request.sessionKey,
-      request.now,
-    );
-    if (stickyToken) {
-      return stickyToken;
-    }
-
+    const stickyToken = this.findStickySessionToken(availableTokens, request.sessionKey, request.now);
+    if (stickyToken) return stickyToken;
     const preferred = this.findPreferredToken(availableTokens, request.config.preferredAccountId);
-    if (preferred) {
-      return preferred;
+    if (preferred) return preferred;
+    if (request.config.schedulingMode === 'earliest-reset' && request.pickEarliestResetCandidate) {
+      return request.pickEarliestResetCandidate(availableTokens, (id) => this.getActiveSessionCount(id, request.now));
     }
-
     if (request.config.schedulingMode === 'performance-first') {
       return this.pickHighestPerformanceEntry(availableTokens, request);
     }
@@ -905,6 +899,12 @@ export class AccountLeaseSelectionPolicy {
       return preferred[0];
     }
 
+    if (request.config.schedulingMode === 'earliest-reset' && request.pickEarliestResetCandidate) {
+      return request.pickEarliestResetCandidate(
+        availableTokens,
+        (id) => this.getActiveSessionCount(id, request.now),
+      )?.[0] ?? null;
+    }
     if (request.config.schedulingMode === 'performance-first') {
       return this.pickHighestPerformanceEntry(availableTokens, request)?.[0] ?? null;
     }

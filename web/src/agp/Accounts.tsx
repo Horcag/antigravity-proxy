@@ -219,12 +219,22 @@ export function Accounts() {
               const accessCheck = a.access_check && (!localCheck || a.access_check.checked_at >= localCheck.checked_at)
                 ? a.access_check : localCheck;
               const isPinned = a.is_preferred ?? preferred.data?.preferred_account_id === a.id;
+              const isNativeClient =
+                Boolean(a.is_native_client) || preferred.data?.native_client?.account_id === a.id;
               return [
                 <>
                   <strong>{a.name || a.email}</strong>
-                  {(isPinned || (a.active_sessions ?? 0) > 0 || (a.native_pinned_sessions ?? 0) > 0) && (
+                  {(isPinned || isNativeClient || (a.active_sessions ?? 0) > 0 || (a.native_pinned_sessions ?? 0) > 0) && (
                     <div className="agp-actions agp-account-tags">
                       {isPinned && <span className="agp-badge agp-pinned">Закреплён</span>}
+                      {isNativeClient && (
+                        <span
+                          className="agp-badge agp-ide-badge"
+                          title="Активный вход в Antigravity IDE (автодетект). В режиме earliest-reset получает штраф дедлайна +36 ч и резерв 20% до последних 12 ч."
+                        >
+                          Вход в IDE
+                        </span>
+                      )}
                       {(a.active_sessions ?? 0) > 0 && (
                         <span className="agp-badge agp-session-badge">
                           Сессий: {a.active_sessions}

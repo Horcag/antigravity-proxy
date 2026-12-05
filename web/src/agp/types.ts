@@ -20,6 +20,7 @@ export interface Account {
   disabled: boolean;
   review_required: boolean;
   is_preferred?: boolean;
+  is_native_client?: boolean;
   active_sessions?: number;
   native_pinned_sessions?: number;
   access_check?: AccessCheck | null;
@@ -64,6 +65,12 @@ export interface PreferredAccountState {
   active_sessions: ActiveSessionBinding[];
   total_active_sessions: number;
   total_native_pinned_sessions: number;
+  native_client?: {
+    account_id: string | null;
+    email: string | null;
+    detected_at: number;
+    source: string;
+  } | null;
 }
 export interface Project {
   id: string;

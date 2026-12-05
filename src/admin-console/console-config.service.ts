@@ -12,7 +12,7 @@ const settings = z.object({
   native_session_pinning: z.boolean().optional(),
   native_align_project_context: z.boolean().optional(),
   http_api_enabled: z.boolean().optional(),
-  scheduling_mode: z.enum(['cache-first', 'balance', 'performance-first']).optional(),
+  scheduling_mode: z.enum(['cache-first', 'balance', 'performance-first', 'earliest-reset']).optional(),
   max_wait_seconds: z.number().min(0).max(300).optional(),
   max_concurrency_per_account: z.number().int().min(1).max(128).optional(),
   request_timeout: z.number().min(1).max(3600).optional(),

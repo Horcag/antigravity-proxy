@@ -46,11 +46,32 @@ export function AccountPinBanner({
   const sessionsElsewhere = activeSessions.length - sessionsOnPinned;
   const pinnedNative = pinnedAccount?.native_pinned_sessions ?? 0;
   const nativeElsewhere = Math.max(0, (preferred?.total_native_pinned_sessions ?? 0) - pinnedNative);
+  const nativeClient = preferred?.native_client ?? null;
 
   return (
     <Card title="Закрепление и перенос сессий">
       <div className="agp-pin-banner">
         <div className="agp-pin-summary">
+          {nativeClient && (nativeClient.email || nativeClient.account_id) && (
+            <div className="agp-actions">
+              <span
+                className="agp-badge agp-ide-badge"
+                title="Определено автоматически по нативному трафику Antigravity IDE"
+              >
+                Вход в IDE
+              </span>
+              <strong>
+                {nativeClient.account_id
+                  ? accountLabel(accounts, nativeClient.account_id)
+                  : nativeClient.email}
+              </strong>
+              <span className="agp-muted">
+                {nativeClient.account_id
+                  ? 'В режиме earliest-reset тратится после близких по сбросу (+36 ч) с резервом 20% для удалённых сессий.'
+                  : 'Не найден в пуле прокси.'}
+              </span>
+            </div>
+          )}
           {pinnedId ? (
             <>
               <div className="agp-actions">

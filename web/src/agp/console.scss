@@ -130,6 +130,11 @@
   color: var(--primary-color, #2563eb);
   font-weight: 600;
 }
+.agp-ide-badge {
+  background: color-mix(in srgb, #7c3aed 16%, transparent);
+  color: #7c3aed;
+  font-weight: 600;
+}
 .agp-session-badge {
   background: var(--bg-tertiary);
   color: var(--text-secondary);

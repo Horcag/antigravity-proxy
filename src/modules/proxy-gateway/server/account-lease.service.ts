@@ -40,7 +40,7 @@ import {
 } from './account-lease-limit-policy';
 import { AccountLeaseConfigPolicy } from './account-lease-config-policy';
 import { proxyModelAvailabilityStore } from './proxy-model-availability-store';
-import { AccountPerformancePolicy } from './account-performance-policy';
+import { AccountPerformancePolicy } from './account-performance-policy'; import { pickEarliestResetEntry } from './account-lease-earliest-reset-policy'; import { NativeClientIdentityTracker, type NativeClientIdentitySnapshot } from './native-client-identity';
 import { CaManager } from './cert/ca-manager'; import { waitForAdmissionSlot } from './admission-wait'; import { buildPoolQuotaProjectionSnapshot, getModelQuotaBlockDeadline } from './account-lease-quota-policy';
 import {
   authorizesMigration,
@@ -137,6 +137,7 @@ export class AccountLeaseService implements OnModuleInit, OnModuleDestroy {
   private readonly accountReservations = new Map<string, Set<string>>();
   private readonly accountBreakerGenerations = new Map<string, number>();
   private readonly performancePolicy = new AccountPerformancePolicy();
+  private readonly nativeClientIdentity = new NativeClientIdentityTracker();
   private readonly suspensionPolicy: AccountLeaseSuspensionPolicy;
   constructor(
     @Optional()
@@ -197,7 +198,7 @@ export class AccountLeaseService implements OnModuleInit, OnModuleDestroy {
       getTokens: () => this.tokens, setTokens: (tokens) => { this.tokens = tokens; },
       onCacheChange: () => {
         this.selectionPolicy.clearSessionBindingsForUnavailableAccounts(new Set(this.tokens.keys()));
-        this.performancePolicy.resetAccounts(new Set(this.tokens.keys()));
+        this.performancePolicy.resetAccounts(new Set(this.tokens.keys())); this.nativeClientIdentity.reconcileWithTokens(this.tokens);
       },
     });
   }
@@ -553,16 +554,14 @@ export class AccountLeaseService implements OnModuleInit, OnModuleDestroy {
           sessionKey,
           skipWait: true,
           model,
-          getEffectiveModelForAccount: (id) =>
-            model ? this.modelPolicy.resolveDynamicModelForAccount(id, model, false) : undefined,
-          getPerformanceScore: (id, effectiveModel) =>
-            this.performancePolicy.score({
-              accountId: id,
-              effectiveModel: effectiveModel ?? model ?? '',
-              remainingQuotaPercent:
-                this.tokens.get(id)?.model_quotas?.[effectiveModel ?? model ?? ''],
-              remainingCooldownMs: Math.max(0, (this.accountCooldowns.get(id) ?? currentNow) - currentNow),
-            }),
+          getEffectiveModelForAccount: (id) => model ? this.modelPolicy.resolveDynamicModelForAccount(id, model, false) : undefined,
+          getPerformanceScore: (id, effectiveModel) => this.performancePolicy.score({ accountId: id, effectiveModel: effectiveModel ?? model ?? '', remainingQuotaPercent: this.tokens.get(id)?.model_quotas?.[effectiveModel ?? model ?? ''], remainingCooldownMs: Math.max(0, (this.accountCooldowns.get(id) ?? currentNow) - currentNow) }),
+          pickEarliestResetCandidate: (candidates, getActiveSessions) => pickEarliestResetEntry({
+            candidates, now: currentNow, model, nativeClientAccountId: this.nativeClientIdentity.getActiveAccountId(),
+            getTokenData: (id) => this.tokens.get(id), getWorkload: (id) => getActiveSessions(id) + this.getInFlightWork(id),
+            getEffectiveModelForAccount: (id) => model ? this.modelPolicy.resolveDynamicModelForAccount(id, model, false) : undefined,
+            getHealthScore: (id, effectiveModel) => this.performancePolicy.healthScore({ accountId: id, effectiveModel: effectiveModel ?? model ?? '', remainingCooldownMs: Math.max(0, (this.accountCooldowns.get(id) ?? currentNow) - currentNow) }),
+          }),
           getInFlightCount: (id) => this.getInFlightWork(id),
           now: currentNow,
           accountCooldowns: this.accountCooldowns,
@@ -968,9 +967,10 @@ export class AccountLeaseService implements OnModuleInit, OnModuleDestroy {
   markModelUnrequestable(accountId: string, modelId: string): void { this.modelPolicy.markModelUnrequestable(accountId, modelId); }
   getModelOutputLimitForAccount(accountId: string, modelName: string): number | undefined { return this.modelPolicy.getModelOutputLimitForAccount(accountId, modelName); }
   getModelThinkingBudgetForAccount(accountId: string, modelName: string): number | undefined { return this.modelPolicy.getModelThinkingBudgetForAccount(accountId, modelName); }
-  observePassiveNativeQuota(endpointKind: 'fetchAvailableModels' | 'retrieveUserQuotaSummary' | 'retrieveUserQuota', rawPayload: Record<string, unknown>, authorizationHeader?: string): boolean {
-    return this.quotaRefreshPolicy.observePassiveQuota(endpointKind, rawPayload, authorizationHeader);
-  }
+  observeNativeClientIdentity(authorizationHeader?: string | string[], projectId?: unknown): void { this.nativeClientIdentity.observeNativeRequest({ authorizationHeader, projectId, getTokens: () => this.tokens }); }
+  observeNativeClientUserInfo(email: unknown, authorizationHeader?: string | string[]): void { this.nativeClientIdentity.observeNativeUserInfo({ email, authorizationHeader, tokens: this.tokens }); }
+  getNativeClientIdentity(): NativeClientIdentitySnapshot | null { return this.nativeClientIdentity.getSnapshot(); }
+  observePassiveNativeQuota(endpointKind: 'fetchAvailableModels' | 'retrieveUserQuotaSummary' | 'retrieveUserQuota', rawPayload: Record<string, unknown>, authorizationHeader?: string): boolean { this.observeNativeClientIdentity(authorizationHeader); return this.quotaRefreshPolicy.observePassiveQuota(endpointKind, rawPayload, authorizationHeader); }
   private startQuotaCatalogRefreshTimer(): void {
     this.stopQuotaCatalogRefreshTimer();
     const scheduleNext = () => {

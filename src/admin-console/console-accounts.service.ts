@@ -28,12 +28,14 @@ export class ConsoleAccountsService {
     const preferredAccountId = (await this.admin.getPreferredAccount()).preferred_account_id;
     const activeSessionCounts = this.leases.getActiveSessionCountsByAccount?.() ?? new Map<string, number>();
     const nativeSessionCounts = CloudAccountRepo.countNativeSessionPinsByAccount();
+    const nativeClient = this.leases.getNativeClientIdentity?.() ?? null;
     return (await this.admin.listAccounts()).map((account) => ({
       id: account.id, name: account.name ?? account.email, email: account.email, provider: account.provider,
       status: account.status, status_reason: account.status_reason, disabled: account.status === 'expired',
       review_required: needsAccountReview(account), quota: account.quota, created_at: account.created_at,
       last_used: account.last_used, access_check: CloudAccountRepo.getAccessCheck(account.id),
       is_preferred: preferredAccountId === account.id,
+      is_native_client: Boolean(nativeClient?.accountId && nativeClient.accountId === account.id),
       active_sessions: activeSessionCounts.get(account.id) ?? 0,
       native_pinned_sessions: nativeSessionCounts.get(account.id) ?? 0,
     }));
@@ -42,6 +44,7 @@ export class ConsoleAccountsService {
     const preferred = await this.admin.getPreferredAccount();
     const activeSessions = this.leases.listActiveSessions?.() ?? [];
     const nativeCounts = CloudAccountRepo.countNativeSessionPinsByAccount();
+    const nativeIdentity = this.leases.getNativeClientIdentity?.() ?? null;
     let totalNativePins = 0;
     for (const count of nativeCounts.values()) totalNativePins += count;
     return {
@@ -50,6 +53,14 @@ export class ConsoleAccountsService {
       active_sessions: activeSessions,
       total_active_sessions: activeSessions.length,
       total_native_pinned_sessions: totalNativePins,
+      native_client: nativeIdentity
+        ? {
+            account_id: nativeIdentity.accountId,
+            email: nativeIdentity.email,
+            detected_at: nativeIdentity.detectedAt,
+            source: nativeIdentity.source,
+          }
+        : null,
     };
   }
   async setPreferred(body: unknown) {
