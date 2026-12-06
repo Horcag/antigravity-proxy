@@ -23,7 +23,7 @@ import { authorizesMigration, createMigrationAuthorization, safeAffinityCommitRe
 import { extractModelName, extractSessionKey, isReplaySafeOperation, composeAttemptRequest, preflightValidateJsonRequest, waitFailoverMigrationDelay } from './cloudcode-request-adapter';
 import { classifyUpstreamFailure, safeDecodeGrpcMessage, type FailureEvidence } from './upstream-failure';
 import { evaluateRetryDecision } from './upstream-retry-decision'; import { observeClientUserAgent } from './request-user-agent';
-import { logUpstreamFailure, sanitizeLogString } from './cloudcode-diagnostics';
+import { logUpstreamFailure, sanitizeLogString } from './cloudcode-diagnostics'; import { nativeMetadataAuditor } from './native-metadata-audit';
 import { formatPoolCapacityError, formatTerminalDownstreamError, resolveHasAlternativeAccounts } from './cloudcode-terminal-response';
 export { isVerifiedSessionKey, isHintSessionKey };
 export type ProtocolFailureCategory = 'inspection-limit' | 'unsupported-encoding' | 'malformed-upstream-message' | 'deadline-exceeded' | 'account-quota' | 'upstream-transient';
@@ -415,7 +415,7 @@ export class CloudCodeFailoverGateway {
         const { urlPath: attemptUrlPath, headers: upstreamHeaders, payloadToSend } = composeAttemptRequest({
           rawBody, reqHeaders: req.headers, targetHost, method, urlPath,
           accessToken: account?.token?.access_token, alignProjectContext: getServerConfig()?.native_align_project_context === true, accountProjectId: account?.token?.project_id,
-        });
+        }); nativeMetadataAuditor.observe({ urlPath: attemptUrlPath, isControlPlane: false, incomingHeaders: req.headers, outgoingHeaders: upstreamHeaders, incomingBody: parsedBody, outgoingBodyBuffer: payloadToSend, accountId: account?.id, accountProjectId: account?.token?.project_id, nativeClientAccountId: this.accountLeaseService?.getNativeClientIdentity?.()?.accountId, transportKey: account?.id ? `account:${account.id}` : 'client:passthrough', hasDedicatedProxy: Boolean(account?.token?.upstream_proxy_url || account?.proxy_url), alignProjectContext: getServerConfig()?.native_align_project_context === true });
         logger.debug(
           `[CloudCodeGateway] Attempt ${attempt} model=${sanitizeLogString(effectiveModel) || 'default'} operation=upstream_attempt`,
         );

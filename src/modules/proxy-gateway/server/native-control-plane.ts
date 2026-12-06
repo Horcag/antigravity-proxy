@@ -7,6 +7,7 @@ import { composeAttemptRequest } from './cloudcode-request-adapter';
 import { openUpstreamHttpsRequest } from './go-upstream-transport';
 import { copyEndToEndHeaders } from './native-upstream-headers';
 import { tryBufferAndProjectQuotaResponse, type PoolQuotaProjectionSnapshot } from './cloudcode-quota-projection';
+import { nativeMetadataAuditor } from './native-metadata-audit';
 import type { PassiveNativeQuotaObserver } from './passive-native-quota';
 
 import { isNativeControlPlaneRequest } from '../../../shared/native-operations';
@@ -30,6 +31,15 @@ export async function forwardNativeControlPlane(
   // The body is streamed unchanged; composeAttemptRequest has not buffered its length.
   delete headers['content-length'];
   if (req.headers['content-length'] !== undefined) headers['content-length'] = req.headers['content-length'];
+  nativeMetadataAuditor.observe({
+    urlPath,
+    isControlPlane: true,
+    incomingHeaders: req.headers,
+    outgoingHeaders: headers,
+    transportKey: 'client:passthrough',
+    hasDedicatedProxy: false,
+    alignProjectContext: getServerConfig()?.native_align_project_context === true,
+  });
 
   await new Promise<void>((resolve) => {
     let settled = false;

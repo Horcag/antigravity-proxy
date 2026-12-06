@@ -40,7 +40,7 @@ import {
 } from './account-lease-limit-policy';
 import { AccountLeaseConfigPolicy } from './account-lease-config-policy';
 import { proxyModelAvailabilityStore } from './proxy-model-availability-store';
-import { AccountPerformancePolicy } from './account-performance-policy'; import { pickEarliestResetEntry } from './account-lease-earliest-reset-policy'; import { NativeClientIdentityTracker, type NativeClientIdentitySnapshot } from './native-client-identity';
+import { AccountPerformancePolicy } from './account-performance-policy'; import { pickEarliestResetEntry } from './account-lease-earliest-reset-policy'; import { NativeClientIdentityTracker, type NativeClientIdentitySnapshot } from './native-client-identity'; import { nativeMetadataAuditor } from './native-metadata-audit';
 import { CaManager } from './cert/ca-manager'; import { waitForAdmissionSlot } from './admission-wait'; import { buildPoolQuotaProjectionSnapshot, getModelQuotaBlockDeadline } from './account-lease-quota-policy';
 import {
   authorizesMigration,
@@ -198,7 +198,7 @@ export class AccountLeaseService implements OnModuleInit, OnModuleDestroy {
       getTokens: () => this.tokens, setTokens: (tokens) => { this.tokens = tokens; },
       onCacheChange: () => {
         this.selectionPolicy.clearSessionBindingsForUnavailableAccounts(new Set(this.tokens.keys()));
-        this.performancePolicy.resetAccounts(new Set(this.tokens.keys())); this.nativeClientIdentity.reconcileWithTokens(this.tokens);
+        this.performancePolicy.resetAccounts(new Set(this.tokens.keys())); this.nativeClientIdentity.reconcileWithTokens(this.tokens); nativeMetadataAuditor.auditPool(this.tokens);
       },
     });
   }
