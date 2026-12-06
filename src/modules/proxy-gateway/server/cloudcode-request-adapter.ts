@@ -297,6 +297,12 @@ export function extractSessionKey(
     const b = parsedBody as any;
     const meta = b.metadata as any;
     const reqObj = b.request as any;
+    const labels = (reqObj?.labels && typeof reqObj.labels === 'object' ? reqObj.labels : undefined) ??
+      (b.labels && typeof b.labels === 'object' ? b.labels : undefined);
+    const cascadeCand = labels?.root_cascade_id ?? labels?.parent_cascade_id ?? labels?.cascade_id;
+    if (typeof cascadeCand === 'string' && cascadeCand.trim()) {
+      return `session:cascade:${cascadeCand.trim()}`;
+    }
     const bodyCand = b.sessionId ?? b.session_id ?? b.conversationId ?? b.conversation_id ?? b.sessionKey ??
       meta?.sessionId ?? meta?.session_id ?? meta?.conversationId ?? meta?.conversation_id ??
       reqObj?.sessionId ?? reqObj?.session_id ?? reqObj?.conversationId ?? reqObj?.conversation_id;
