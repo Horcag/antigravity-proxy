@@ -55,8 +55,15 @@ describe('nativeMetadataAuditor', () => {
       model: 'gemini-4-neon-high',
       project: 'ide-main-project',
       requestId: 'req-secret-123',
+      unknownNested: { installUuid: '123e4567-e89b-12d3-a456-426614174000' },
       request: {
         contents: [{ role: 'user', parts: [{ text: 'TOP SECRET PROMPT' }] }],
+        systemInstruction: { parts: [{ text: 'Signed in user: lozzagara78@gmail.com' }] },
+        generationConfig: { temperature: 0.2, thinkingConfig: { thinkingBudget: 1024 } },
+        labels: {
+          surface: 'antigravity',
+          installation_id: '550e8400-e29b-41d4-a716-446655440000',
+        },
         sessionId: 'sess-shared-xyz',
       },
     };
@@ -92,6 +99,7 @@ describe('nativeMetadataAuditor', () => {
       accountId: 'account-2-uuid',
       accountProjectId: 'acc2-project',
       nativeClientAccountId: 'account-1-uuid',
+      nativeClientEmail: 'lozzagara78@gmail.com',
       transportKey: 'account:account-2-uuid',
       hasDedicatedProxy: false,
       alignProjectContext: true,
@@ -100,7 +108,16 @@ describe('nativeMetadataAuditor', () => {
 
     expect(entry1.projectStatus).toBe('rewritten');
     expect(entry1.userProjectHeaderStatus).toBe('rewritten');
+    expect(entry1.jsonLabelKeys).toEqual(['request.installation_id', 'request.surface']);
+    expect(entry1.jsonLabels['request.surface']).toMatchObject({ shape: 'enum', safeValue: 'antigravity' });
+    expect(entry1.jsonLabels['request.installation_id']).toMatchObject({ shape: 'uuid' });
+    expect(entry1.jsonLabels['request.installation_id'].safeValue).toBeUndefined();
+    expect(entry1.jsonExtraFields['unknownNested.installUuid']).toMatchObject({ shape: 'uuid' });
+    expect(entry1.jsonGenerationConfigKeys).toEqual(['temperature', 'thinkingConfig']);
+    expect(entry1.systemInstructionContainsNativeEmail).toBe(true);
     expect(JSON.stringify(entry1)).not.toContain('TOP SECRET PROMPT');
+    expect(JSON.stringify(entry1)).not.toContain('lozzagara78@gmail.com');
+    expect(JSON.stringify(entry1)).not.toContain('550e8400-e29b-41d4-a716-446655440000');
     expect(JSON.stringify(entry1)).not.toContain('SECRET_CLIENT_TOKEN');
     expect(JSON.stringify(entry1)).not.toContain('ACCOUNT_2_TOKEN');
     expect(JSON.stringify(entry1)).not.toContain('google_secret');
@@ -140,5 +157,7 @@ describe('nativeMetadataAuditor', () => {
     const sharedNames = snapshot.crossAccountSharedSignals.map((s) => s.signal);
     expect(sharedNames).toContain('header.x-client-data');
     expect(sharedNames).toContain('json.request.sessionId');
+    expect(sharedNames).toContain('label.request.installation_id');
+    expect(sharedNames).toContain('json.unknownNested.installUuid');
   });
 });

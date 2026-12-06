@@ -1,8 +1,13 @@
-import crypto from 'node:crypto';
 import type { IncomingHttpHeaders } from 'node:http';
 import { logger } from '../../../shared/logging/logger';
 import { extractSanitizedOperation, maskAccountId } from './cloudcode-diagnostics';
 import { decompressBody } from './cloudcode-request-adapter';
+import {
+  asRecord,
+  extractJsonMetadata,
+  shortHash,
+  type MetadataFieldSummary,
+} from './native-metadata-extractor';
 import type { AccountLeaseTokenData } from './account-lease-token-types';
 
 const FALLBACK_PROJECTS = new Set(['silver-orbit-5m7qc']);
@@ -19,30 +24,9 @@ const SAFE_HEADER_VALUE_ALLOWLIST = new Set([
 ]);
 const IDENTITY_HEADER_PATTERN =
   /^(x-client|x-device|x-machine|x-install|x-session|x-conversation|x-trace|x-cloud-trace|x-goog-user|x-goog-.*id|x-ide|x-user|x-request|x-forwarded|cookie|baggage|traceparent)/i;
-const IDENTITY_JSON_KEYS = [
-  'project',
-  'duetProject',
-  'sessionId',
-  'session_id',
-  'conversationId',
-  'conversation_id',
-  'userId',
-  'user_id',
-  'requestId',
-  'request_id',
-  'requestType',
-  'userAgent',
-  'ideType',
-  'ideVersion',
-  'ideName',
-  'clientId',
-  'deviceId',
-  'machineId',
-  'installationId',
-] as const;
 
 const MAX_ENVELOPES = 40;
-const MAX_SHARED_SIGNAL_KEYS = 200;
+const MAX_SHARED_SIGNAL_KEYS = 250;
 const LOG_DEDUPE_WINDOW_MS = 5 * 60_000;
 
 export type ProjectAlignmentStatus =
@@ -76,8 +60,12 @@ export interface NativeEnvelopeAuditEntry {
   suspiciousHeaders: SuspiciousHeaderSummary[];
   jsonTopKeys: string[];
   jsonRequestKeys: string[];
+  jsonGenerationConfigKeys: string[];
   jsonMetadataKeys: string[];
-  jsonIdentityFields: Record<string, string>;
+  jsonLabelKeys: string[];
+  jsonLabels: Record<string, MetadataFieldSummary>;
+  jsonExtraFields: Record<string, MetadataFieldSummary>;
+  systemInstructionContainsNativeEmail: boolean;
   projectStatus: ProjectAlignmentStatus;
   userProjectHeaderStatus: ProjectAlignmentStatus;
 }
@@ -96,6 +84,8 @@ export interface PoolProjectAuditSnapshot {
 export interface CrossAccountSharedSignal {
   signal: string;
   valueHash: string;
+  shape?: string;
+  safeValue?: string | number | boolean;
   accountCount: number;
   accountTags: string[];
   lastSeenAt: number;
@@ -105,10 +95,6 @@ export interface NativeMetadataAuditSnapshot {
   poolProjectAudit: PoolProjectAuditSnapshot | null;
   observedEnvelopes: NativeEnvelopeAuditEntry[];
   crossAccountSharedSignals: CrossAccountSharedSignal[];
-}
-
-function shortHash(value: string): string {
-  return crypto.createHash('sha256').update(value).digest('hex').slice(0, 10);
 }
 
 function headerToString(value: string | string[] | undefined): string | undefined {
@@ -125,16 +111,10 @@ function extractCookieNames(raw: string): string[] {
     .sort();
 }
 
-function asObject(value: unknown): Record<string, unknown> | null {
-  return value && typeof value === 'object' && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : null;
-}
-
 function extractJsonProject(parsed: Record<string, unknown> | null): string | undefined {
   if (!parsed) return undefined;
   if (typeof parsed.project === 'string' && parsed.project.trim()) return parsed.project.trim();
-  const reqObj = asObject(parsed.request);
+  const reqObj = asRecord(parsed.request);
   if (reqObj && typeof reqObj.project === 'string' && reqObj.project.trim()) return reqObj.project.trim();
   return undefined;
 }
@@ -157,48 +137,19 @@ function classifyProjectStatus(params: {
   return 'leaked_mismatch';
 }
 
-function collectJsonIdentityFields(parsed: Record<string, unknown> | null): {
-  topKeys: string[];
-  requestKeys: string[];
-  metadataKeys: string[];
-  identityFields: Record<string, string>;
-} {
-  if (!parsed) return { topKeys: [], requestKeys: [], metadataKeys: [], identityFields: {} };
-  const topKeys = Object.keys(parsed).sort();
-  const reqObj = asObject(parsed.request);
-  const requestKeys = reqObj ? Object.keys(reqObj).sort() : [];
-  const topMeta = asObject(parsed.metadata);
-  const reqMeta = reqObj ? asObject(reqObj.metadata) : null;
-  const metaKeys = new Set<string>([
-    ...Object.keys(topMeta ?? {}),
-    ...Object.keys(reqMeta ?? {}),
-  ]);
-  const identityFields: Record<string, string> = {};
-  const recordField = (prefix: string, container: Record<string, unknown> | null) => {
-    if (!container) return;
-    for (const key of IDENTITY_JSON_KEYS) {
-      const val = container[key];
-      if (typeof val === 'string' && val.trim()) {
-        const trimmed = val.trim();
-        const fullKey = prefix ? `${prefix}.${key}` : key;
-        identityFields[fullKey] =
-          key === 'ideType' || key === 'ideVersion' || key === 'ideName' || key === 'requestType' || key === 'userAgent'
-            ? trimmed.slice(0, 80)
-            : `hash:${shortHash(trimmed)}`;
-      }
-    }
-  };
-  recordField('', parsed);
-  recordField('request', reqObj);
-  recordField('metadata', topMeta);
-  recordField('request.metadata', reqMeta);
-  return { topKeys, requestKeys, metadataKeys: [...metaKeys].sort(), identityFields };
+interface TrackedSignalEntry {
+  signal: string;
+  valueHash: string;
+  shape?: string;
+  safeValue?: string | number | boolean;
+  accounts: Set<string>;
+  lastSeenAt: number;
 }
 
 class NativeMetadataAuditor {
   private poolAudit: PoolProjectAuditSnapshot | null = null;
   private envelopes = new Map<string, NativeEnvelopeAuditEntry>();
-  private signalAccounts = new Map<string, { signal: string; valueHash: string; accounts: Set<string>; lastSeenAt: number }>();
+  private signalAccounts = new Map<string, TrackedSignalEntry>();
   private lastLoggedAt = new Map<string, number>();
 
   private isTestEnv(): boolean {
@@ -218,11 +169,9 @@ class NativeMetadataAuditor {
       totalAccounts++;
       if (token.upstream_proxy_url?.trim()) accountsWithDedicatedProxy++;
       const pid = token.project_id?.trim();
-      if (!pid) {
-        accountsMissingProjectId++;
-      } else if (FALLBACK_PROJECTS.has(pid)) {
-        accountsWithFallbackProjectId++;
-      } else {
+      if (!pid) accountsMissingProjectId++;
+      else if (FALLBACK_PROJECTS.has(pid)) accountsWithFallbackProjectId++;
+      else {
         accountsWithProjectId++;
         projectCounts.set(pid, (projectCounts.get(pid) ?? 0) + 1);
       }
@@ -243,7 +192,6 @@ class NativeMetadataAuditor {
       uniqueProjectIds: projectCounts.size,
     };
     this.poolAudit = snapshot;
-
     if (!this.isTestEnv() && totalAccounts > 0) {
       logger.info(`[NativeMetadataAudit] pool_project_audit ${JSON.stringify(snapshot)}`);
     }
@@ -260,6 +208,7 @@ class NativeMetadataAuditor {
     accountId?: string;
     accountProjectId?: string;
     nativeClientAccountId?: string | null;
+    nativeClientEmail?: string | null;
     transportKey: string;
     hasDedicatedProxy: boolean;
     alignProjectContext: boolean;
@@ -294,16 +243,13 @@ class NativeMetadataAuditor {
     const safeHeaderValues: Record<string, string> = {};
     const suspiciousHeaders: SuspiciousHeaderSummary[] = [];
     for (const [name, outVal] of outHeadersNorm.entries()) {
-      if (SAFE_HEADER_VALUE_ALLOWLIST.has(name)) {
-        safeHeaderValues[name] = outVal.slice(0, 160);
-      }
+      if (SAFE_HEADER_VALUE_ALLOWLIST.has(name)) safeHeaderValues[name] = outVal.slice(0, 160);
       if (IDENTITY_HEADER_PATTERN.test(name)) {
-        const inVal = inHeadersNorm.get(name);
         suspiciousHeaders.push({
           name,
           valueHash: shortHash(outVal),
           ...(name === 'cookie' ? { cookieNames: extractCookieNames(outVal) } : {}),
-          changedFromIncoming: inVal !== outVal,
+          changedFromIncoming: inHeadersNorm.get(name) !== outVal,
         });
       }
     }
@@ -313,11 +259,11 @@ class NativeMetadataAuditor {
       try {
         const decomp = decompressBody(params.outgoingBodyBuffer, outHeadersNorm.get('content-encoding'));
         const parsedOut = !decomp.error && decomp.text ? (JSON.parse(decomp.text) as unknown) : null;
-        if (asObject(parsedOut)) outgoingParsed = parsedOut as Record<string, unknown>;
-      } catch { /* Non-JSON payload; keep incoming parsed structure. */ }
+        if (asRecord(parsedOut)) outgoingParsed = parsedOut as Record<string, unknown>;
+      } catch { /* Keep incoming parsed structure. */ }
     }
 
-    const jsonInfo = collectJsonIdentityFields(outgoingParsed);
+    const meta = extractJsonMetadata(outgoingParsed, params.nativeClientEmail);
     const incomingProject = extractJsonProject(params.incomingBody ?? null);
     const outgoingProject = extractJsonProject(outgoingParsed) ??
       (params.alignProjectContext && params.accountProjectId && incomingProject ? params.accountProjectId.trim() : incomingProject);
@@ -337,14 +283,17 @@ class NativeMetadataAuditor {
 
     if (!params.isControlPlane && params.accountId) {
       const accountKey = `acct:${shortHash(params.accountId)}`;
-      if (outgoingProject) this.trackSignal('json.project', shortHash(outgoingProject), accountKey, now);
+      if (outgoingProject) this.trackSignal('json.project', shortHash(outgoingProject), accountKey, now, 'string');
       for (const sh of suspiciousHeaders) {
-        this.trackSignal(`header.${sh.name}`, sh.valueHash, accountKey, now);
+        this.trackSignal(`header.${sh.name}`, sh.valueHash, accountKey, now, 'header');
       }
-      for (const [field, val] of Object.entries(jsonInfo.identityFields)) {
-        if (field === 'project' || field === 'request.project') continue;
-        if (val.startsWith('hash:')) {
-          this.trackSignal(`json.${field}`, val.slice(5), accountKey, now);
+      for (const [labelPath, summary] of Object.entries(meta.labels)) {
+        this.trackSignal(`label.${labelPath}`, summary.hash, accountKey, now, summary.shape, summary.safeValue);
+      }
+      for (const [fieldPath, summary] of Object.entries(meta.extraFields)) {
+        if (fieldPath === 'project' || fieldPath === 'request.project' || fieldPath === 'model') continue;
+        if (summary.shape === 'uuid' || summary.shape === 'hex_id' || summary.shape === 'email' || summary.shape === 'string') {
+          this.trackSignal(`json.${fieldPath}`, summary.hash, accountKey, now, summary.shape, summary.safeValue);
         }
       }
     }
@@ -365,10 +314,14 @@ class NativeMetadataAuditor {
       removedHeaderNames,
       safeHeaderValues,
       suspiciousHeaders,
-      jsonTopKeys: jsonInfo.topKeys,
-      jsonRequestKeys: jsonInfo.requestKeys,
-      jsonMetadataKeys: jsonInfo.metadataKeys,
-      jsonIdentityFields: jsonInfo.identityFields,
+      jsonTopKeys: meta.topKeys,
+      jsonRequestKeys: meta.requestKeys,
+      jsonGenerationConfigKeys: meta.generationConfigKeys,
+      jsonMetadataKeys: meta.metadataKeys,
+      jsonLabelKeys: meta.labelKeys,
+      jsonLabels: meta.labels,
+      jsonExtraFields: meta.extraFields,
+      systemInstructionContainsNativeEmail: meta.systemInstructionContainsNativeEmail,
       projectStatus,
       userProjectHeaderStatus,
     };
@@ -377,11 +330,12 @@ class NativeMetadataAuditor {
       operation,
       params.isControlPlane ? 'cp' : 'inf',
       incomingHeaderNames.join(','),
-      jsonInfo.topKeys.join(','),
-      jsonInfo.requestKeys.join(','),
-      jsonInfo.metadataKeys.join(','),
+      meta.topKeys.join(','),
+      meta.requestKeys.join(','),
+      meta.labelKeys.join(','),
       projectStatus,
       userProjectHeaderStatus,
+      meta.systemInstructionContainsNativeEmail ? 'email_in_sys' : 'no_email_in_sys',
     ].join('|');
 
     if (this.envelopes.size >= MAX_ENVELOPES && !this.envelopes.has(dedupeKey)) {
@@ -394,7 +348,8 @@ class NativeMetadataAuditor {
       projectStatus === 'leaked_mismatch' ||
       projectStatus === 'unverified_missing_account_project' ||
       userProjectHeaderStatus === 'leaked_mismatch' ||
-      userProjectHeaderStatus === 'unverified_missing_account_project';
+      userProjectHeaderStatus === 'unverified_missing_account_project' ||
+      (meta.systemInstructionContainsNativeEmail && !isNativeClientAccount);
 
     const lastLog = this.lastLoggedAt.get(dedupeKey) ?? 0;
     if (!this.isTestEnv() && (lastLog === 0 || (hasLeakRisk && now - lastLog >= LOG_DEDUPE_WINDOW_MS))) {
@@ -414,6 +369,8 @@ class NativeMetadataAuditor {
         crossAccountSharedSignals.push({
           signal: item.signal,
           valueHash: item.valueHash,
+          ...(item.shape ? { shape: item.shape } : {}),
+          ...(item.safeValue !== undefined ? { safeValue: item.safeValue } : {}),
           accountCount: item.accounts.size,
           accountTags: [...item.accounts].sort(),
           lastSeenAt: item.lastSeenAt,
@@ -435,7 +392,14 @@ class NativeMetadataAuditor {
     this.lastLoggedAt.clear();
   }
 
-  private trackSignal(signal: string, valueHash: string, accountTag: string, now: number): void {
+  private trackSignal(
+    signal: string,
+    valueHash: string,
+    accountKey: string,
+    now: number,
+    shape?: string,
+    safeValue?: string | number | boolean,
+  ): void {
     const key = `${signal}:${valueHash}`;
     let entry = this.signalAccounts.get(key);
     if (!entry) {
@@ -443,17 +407,19 @@ class NativeMetadataAuditor {
         const oldest = this.signalAccounts.keys().next().value;
         if (oldest) this.signalAccounts.delete(oldest);
       }
-      entry = { signal, valueHash, accounts: new Set(), lastSeenAt: now };
+      entry = { signal, valueHash, shape, safeValue, accounts: new Set(), lastSeenAt: now };
       this.signalAccounts.set(key, entry);
     }
     const prevSize = entry.accounts.size;
-    entry.accounts.add(accountTag);
+    entry.accounts.add(accountKey);
     entry.lastSeenAt = now;
     if (!this.isTestEnv() && prevSize < 2 && entry.accounts.size >= 2) {
       logger.warn(
         `[NativeMetadataAudit] cross_account_shared_signal ${JSON.stringify({
           signal,
           valueHash,
+          ...(shape ? { shape } : {}),
+          ...(safeValue !== undefined ? { safeValue } : {}),
           accountCount: entry.accounts.size,
           accountTags: [...entry.accounts].sort(),
         })}`,
