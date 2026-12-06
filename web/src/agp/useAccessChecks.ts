@@ -21,8 +21,9 @@ export function useAccessChecks(refresh: () => Promise<void>) {
   const [error, setError] = useState('');
   const [results, setResults] = useState<Record<string, AccessCheck>>({});
   useEffect(() => () => { stop.current = true; }, []);
-  async function run(accounts: Account[]) {
+  async function run(accounts: Account[], options?: { verifyGeneration?: boolean }) {
     if (running.current || accounts.length === 0) return;
+    const verifyGeneration = Boolean(options?.verifyGeneration);
     running.current = true;
     stop.current = false;
     setBusy(true);
@@ -36,7 +37,7 @@ export function useAccessChecks(refresh: () => Promise<void>) {
       for (let i = 0; i < accounts.length; i++) {
         const account = accounts[i];
         if (stop.current) break;
-        if (hasFreshLiveTrafficConfirmation(account, nowMs)) {
+        if (!verifyGeneration && hasFreshLiveTrafficConfirmation(account, nowMs)) {
           skipped++;
           completed++;
           continue;
@@ -52,7 +53,10 @@ export function useAccessChecks(refresh: () => Promise<void>) {
         setProgress(`Проверка ${completed + 1} из ${accounts.length}: ${account.email}`);
         try {
           const result = await consoleApi<AccessCheck>(
-            `/accounts/${encodeURIComponent(account.id)}/check-access`, 'POST', undefined, 65000
+            `/accounts/${encodeURIComponent(account.id)}/check-access`,
+            'POST',
+            verifyGeneration ? { verifyGeneration: true } : undefined,
+            65000
           );
           setResults((previous) => ({ ...previous, [account.id]: result }));
         } catch (e) {

@@ -64,7 +64,7 @@ import {
 import { preflightNativeGeminiRequest } from './native-gemini-request';
 import { extractCanonicalUserTurnText } from './cloudcode-failover-gateway';
 import { getUpstreamDiagnosticContext, logUpstreamTerminalDiagnostic } from './cloudcode-diagnostics';
-import { UPSTREAM_STREAM_STATUS_CODES, resolveUpstreamStreamFailureReason } from './upstream-stream-status';
+import { UPSTREAM_STREAM_STATUS_CODES, createUpstreamStreamRequestError } from './upstream-stream-status';
 
 interface StreamIdleTimer {
   reset: () => void;
@@ -1510,11 +1510,7 @@ export class ProxyService {
       const status =
         this.normalizeUpstreamStreamStatus(errorRecord.code) ??
         this.normalizeUpstreamStreamStatus(errorRecord.status);
-      return new UpstreamRequestError({
-        status,
-        headers: { retryAfter: this.extractUpstreamStreamRetryAfter(errorRecord, record) },
-        reason: resolveUpstreamStreamFailureReason(status, record),
-      });
+      return createUpstreamStreamRequestError(status, this.extractUpstreamStreamRetryAfter(errorRecord, record), record);
     }
 
     return new UpstreamRequestError({

@@ -2,6 +2,7 @@ import { once } from 'node:events';
 import type { ClientHttp2Session, ClientHttp2Stream } from 'node:http2';
 import { connectNativeSpeech, SPEECH_RPC } from './native-speech-connection';
 import { decodeSpeechResponse, GrpcFrameDecoder, grpcFrame, setupMessage } from './native-speech-protocol';
+import { extractSafeGoogleValidationUrl } from '../upstream-failure';
 
 export interface SpeechHandshakeProbeOptions {
   accessToken: string;
@@ -23,19 +24,6 @@ export type SpeechHandshakeProbeOutcome =
 
 export interface SpeechHandshakeProbeDeps {
   connect?: (proxyUrl: string | undefined, signal: AbortSignal) => Promise<ClientHttp2Session>;
-}
-
-function toSafeGoogleValidationUrl(raw: string): string | undefined {
-  const match = /https:\/\/[^\s"'<>]+/.exec(raw);
-  if (!match) return undefined;
-  try {
-    const parsed = new URL(match[0]);
-    if (parsed.protocol !== 'https:') return undefined;
-    if (!/(^|\.)google\.com$/i.test(parsed.hostname)) return undefined;
-    return parsed.toString();
-  } catch {
-    return undefined;
-  }
 }
 
 /**
@@ -123,7 +111,7 @@ export async function probeNativeSpeechHandshake(
           httpStatus: 403,
           grpcStatus,
           message,
-          validationUrl: toSafeGoogleValidationUrl(message),
+          validationUrl: extractSafeGoogleValidationUrl(message),
         });
         return;
       }

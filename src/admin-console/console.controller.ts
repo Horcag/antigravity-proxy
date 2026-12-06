@@ -19,7 +19,15 @@ export class ConsoleController {
   @Delete('accounts/preferred') clearPreferred() { return this.accounts.clearPreferred(); }
   @Post('accounts/sessions/repin') repinSession(@Body() body: unknown) { return this.accounts.repinSession(body); }
   @Post('accounts/check-access') checkAllAccess() { return this.accounts.checkAllAccess(); }
-  @Post('accounts/:id/check-access') checkAccess(@Param('id') id: string) { return this.accounts.checkAccess(id); }
+  @Post('accounts/:id/check-access') checkAccess(
+    @Param('id') id: string,
+    @Query('verifyGeneration') verifyGenerationQuery?: string,
+    @Body() body?: unknown,
+  ) {
+    const bodyFlag = typeof body === 'object' && body !== null && (body as { verifyGeneration?: unknown }).verifyGeneration === true;
+    const verifyGeneration = bodyFlag || verifyGenerationQuery === '1' || verifyGenerationQuery === 'true';
+    return this.accounts.checkAccess(id, verifyGeneration ? { verifyGeneration: true } : undefined);
+  }
   @Post('accounts/import') importAccounts(@Body() body: unknown) { return this.accounts.import(body); }
   @Patch('accounts/:id') setDisabled(@Param('id') id: string, @Body() body: unknown) { return this.accounts.setDisabled(id, body); }
   @Delete('accounts/:id') removeAccount(@Param('id') id: string) { return this.admin.removeAccount(id); }

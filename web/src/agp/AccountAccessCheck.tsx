@@ -1,4 +1,5 @@
 import { Button, ErrorMessage } from './shared';
+import { ExternalLinkWithCopy, LinkedText } from './LinkWithCopy';
 import { formatSamaraDateTime } from './time';
 import type { AccessCheck } from './types';
 import type { useAccessChecks } from './useAccessChecks';
@@ -35,12 +36,10 @@ export function AccessCheckStatus({ result }: { result?: AccessCheck | null }) {
         : result.evidence.stage === 'oauth'
           ? 'Проверка остановилась на OAuth: ответ Google не получен.'
           : 'HTTP-ответ Google не получен.'}</small>
-      <small>{result.message}</small>
+      <small><LinkedText text={result.message} /></small>
       {validationUrl && (
         <small>
-          <a href={validationUrl} target="_blank" rel="noopener noreferrer">
-            Открыть проверку Google
-          </a>
+          <ExternalLinkWithCopy href={validationUrl} label="Открыть проверку Google" />
         </small>
       )}
       <small>

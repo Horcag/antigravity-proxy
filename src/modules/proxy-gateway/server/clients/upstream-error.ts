@@ -1,5 +1,6 @@
 import { isNumber, isObjectLike, isString } from 'lodash-es';
 import axios, { AxiosRequestConfig } from 'axios';
+import type { FailureEvidence } from '../upstream-failure';
 
 export function getUpstreamRequestCancellation(error: unknown, signal?: AxiosRequestConfig['signal']): Error | undefined {
   if (signal?.aborted || axios.isCancel(error) || (error instanceof Error && error.name === 'AbortError')) {
@@ -32,6 +33,9 @@ export const UPSTREAM_FAILURE_REASONS = [
 
 export type UpstreamFailureReason = (typeof UPSTREAM_FAILURE_REASONS)[number];
 
+/** Public-safe upstream failure classification without raw upstream payloads. */
+export type SanitizedAccessCheckEvidence = Omit<FailureEvidence, 'rawErrorText'>;
+
 const MAX_RETRY_AFTER_SECONDS = 24 * 60 * 60;
 
 /**
@@ -43,11 +47,13 @@ export class UpstreamRequestError extends Error {
   readonly status?: number;
   readonly headers?: UpstreamErrorHeaders;
   readonly reason: UpstreamFailureReason;
+  readonly accessCheckEvidence?: SanitizedAccessCheckEvidence;
 
   constructor(params: {
     status?: number;
     headers?: UpstreamErrorHeaders;
     reason?: UpstreamFailureReason;
+    accessCheckEvidence?: SanitizedAccessCheckEvidence;
   }) {
     if (params.status !== undefined && (!isNumber(params.status) || !Number.isInteger(params.status))) {
       throw new TypeError('status must be an integer');
@@ -67,6 +73,7 @@ export class UpstreamRequestError extends Error {
     this.name = 'UpstreamRequestError';
     this.status = status;
     this.reason = params.reason ?? 'upstream_error';
+    this.accessCheckEvidence = params.accessCheckEvidence;
 
     const retryAfter = normalizeRetryAfter(params.headers?.retryAfter);
     this.headers = retryAfter ? { retryAfter } : undefined;

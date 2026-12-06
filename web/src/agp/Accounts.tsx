@@ -7,6 +7,7 @@ import type { Account, PreferredAccountState } from './types';
 import { formatConsoleValue, formatSamaraDateTime } from './time';
 import { compareAccountsByWeeklyReset, shortQuotaGroupLabel, summarizeAccountQuota } from './quotaSummary';
 import { AccessCheckProgress, AccessCheckStatus } from './AccountAccessCheck';
+import { LinkedText } from './LinkWithCopy';
 import { AccountPinBanner } from './AccountPinBanner';
 import { useAccessChecks } from './useAccessChecks';
 import { QUOTA_POLL_MS, useQuotaRefresh } from './useQuotaRefresh';
@@ -392,7 +393,7 @@ export function Accounts() {
                 .map(([k, v]) => (
                   <div key={k}>
                     <dt>{k}</dt>
-                    <dd>{formatConsoleValue(k, v)}</dd>
+                    <dd><LinkedText text={formatConsoleValue(k, v)} /></dd>
                   </div>
                 ))}
             </dl>
@@ -446,6 +447,15 @@ export function Accounts() {
                   Закрепить и перевести сессии
                 </Button>
               )}
+              <Button
+                size="sm"
+                variant="secondary"
+                loading={checks.current === selectedCurrent.id}
+                disabled={checks.busy || mutation.busy}
+                onClick={() => void checks.run([selectedCurrent], { verifyGeneration: true })}
+              >
+                Тест генерации
+              </Button>
               <Link
                 className="btn btn-secondary"
                 to={`/requests?accountId=${encodeURIComponent(selectedCurrent.id)}`}
@@ -538,19 +548,29 @@ export function Accounts() {
               readOnly
               onFocus={(e) => e.currentTarget.select()}
             />
-            <Button
-              variant="secondary"
-              onClick={async () => {
-                try {
-                  await navigator.clipboard.writeText(oauth.url);
-                  setOauthCopied(true);
-                } catch {
-                  mutation.setError('Не удалось скопировать. Выделите ссылку в поле и скопируйте вручную.');
-                }
-              }}
-            >
-              {oauthCopied ? 'Ссылка скопирована' : 'Копировать ссылку'}
-            </Button>
+            <div className="agp-actions">
+              <a
+                href={oauth.url}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="btn btn-secondary"
+              >
+                Открыть ссылку
+              </a>
+              <Button
+                variant="secondary"
+                onClick={async () => {
+                  try {
+                    await navigator.clipboard.writeText(oauth.url);
+                    setOauthCopied(true);
+                  } catch {
+                    mutation.setError('Не удалось скопировать. Выделите ссылку в поле и скопируйте вручную.');
+                  }
+                }}
+              >
+                {oauthCopied ? 'Ссылка скопирована' : 'Копировать ссылку'}
+              </Button>
+            </div>
             <p>
               Скопируйте ссылку и откройте её в профиле браузера с нужным Google-аккаунтом.
               Выполните вход и разрешите доступ. Ссылка действует 10 минут; оставьте это окно открытым.

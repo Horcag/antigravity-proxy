@@ -12,6 +12,7 @@ import {
 import { formatMetric, historyParams, metricLabels, requestsHref } from './trafficNavigation';
 import type { Account, Project, RequestEntry, Statistics } from './types';
 import { Button, Card, DataTable, PageHeader, display, useResource } from './shared';
+import { LinkedText } from './LinkWithCopy';
 
 export function Requests() {
   const [params, setParams] = useSearchParams();
@@ -364,7 +365,7 @@ export function Requests() {
                 .map(([key, value]) => (
                   <div key={key}>
                     <dt>{key}</dt>
-                    <dd>{formatConsoleValue(key, value)}</dd>
+                    <dd><LinkedText text={formatConsoleValue(key, value)} /></dd>
                   </div>
                 ))}
             </dl>

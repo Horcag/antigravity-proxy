@@ -80,6 +80,10 @@ export interface AccountAccessCheckDeps {
   probeSpeech?: typeof probeNativeSpeechHandshake;
 }
 
+export interface AccountAccessCheckOptions {
+  verifyGeneration?: boolean;
+}
+
 export class AccountAccessCheckService {
   private readonly pending = new Map<string, Promise<AccountAccessCheck>>();
   private batch?: Promise<{ results: AccountAccessCheck[] }>;
@@ -91,11 +95,13 @@ export class AccountAccessCheckService {
     this.probeSpeech = deps.probeSpeech ?? ((options) => nativeSpeechProbeRunner.probe(options));
   }
 
-  check(id: string): Promise<AccountAccessCheck> {
-    const pending = this.pending.get(id);
+  check(id: string, options: AccountAccessCheckOptions = {}): Promise<AccountAccessCheck> {
+    const verifyGeneration = Boolean(options.verifyGeneration);
+    const key = `${id}:${verifyGeneration ? 'gen' : 'std'}`;
+    const pending = this.pending.get(key);
     if (pending) return pending;
-    const operation = this.run(id).finally(() => this.pending.delete(id));
-    this.pending.set(id, operation);
+    const operation = this.run(id, verifyGeneration).finally(() => this.pending.delete(key));
+    this.pending.set(key, operation);
     return operation;
   }
 
@@ -134,7 +140,7 @@ export class AccountAccessCheckService {
     return this.batch;
   }
 
-  private async run(id: string): Promise<AccountAccessCheck> {
+  private async run(id: string, verifyGeneration = false): Promise<AccountAccessCheck> {
     const account = await CloudAccountRepo.getAccount(id);
     if (!account) throw new NotFoundException('Account not found');
     const previous = CloudAccountRepo.getAccessCheck(id);
@@ -142,10 +148,10 @@ export class AccountAccessCheckService {
     const priorBan = previous?.outcome === 'banned' || (previous?.outcome !== 'working' && baselineBan);
     const identity = { value: accountAccessCheckIdentity(account) };
     const started = performance.now();
-    const probe = await this.probe(account, identity);
+    const probe = await this.probe(account, identity, previous, verifyGeneration);
     const duration_ms = Math.round(performance.now() - started);
     const previousReason = previous?.reason ?? (baselineBan ? 'tos_violation' : undefined);
-    const sameEvidence = !previous || (previous.message === probe.message && (['stage', 'model', 'http_status', 'rule_id'] as const)
+    const sameEvidence = !previous || (previous.message === probe.message && (['stage', 'model', 'http_status', 'rule_id', 'validation_url'] as const)
       .every((key) => previous.evidence[key] === probe.evidence[key]));
     const result: AccountAccessCheck = {
       account_id: id, ...probe, duration_ms, checked_at: new Date().toISOString(),
@@ -162,7 +168,12 @@ export class AccountAccessCheckService {
     return result;
   }
 
-  private async probe(account: CloudAccount, identity: { value: string }): Promise<ProbeResult> {
+  private async probe(
+    account: CloudAccount,
+    identity: { value: string },
+    previous: AccountAccessCheck | null = null,
+    verifyGeneration = false,
+  ): Promise<ProbeResult> {
     if (account.provider !== 'google') return { outcome: 'inconclusive', reason: 'unsupported_provider', message: 'Проверка доступа поддерживает только аккаунты Google.', evidence: { stage: 'configuration' } };
     const signal = AbortSignal.timeout(CHECK_TIMEOUT_MS);
     const proxyUrl = account.token.upstream_proxy_url || account.proxy_url;
@@ -255,6 +266,10 @@ export class AccountAccessCheckService {
         };
       };
 
+      if (verifyGeneration) {
+        return await runGenerationFallback('Выполнен прямой тест генерации по запросу оператора.');
+      }
+
       stage = 'speech';
       const loadModels = () => runWithGoTransportKey(transportKey, () =>
         this.fetchSpeechModels(token.access_token, token.project_id, speechProxyUrl, signal),
@@ -266,7 +281,11 @@ export class AccountAccessCheckService {
         if (err instanceof Error && /HTTP 401\b/.test(err.message)) {
           stage = 'oauth';
           await refresh();
-          stage = 'speech';
+          if (verifyGeneration) {
+        return await runGenerationFallback('Выполнен прямой тест генерации по запросу оператора.');
+      }
+
+      stage = 'speech';
           models = await loadModels();
         } else {
           throw err;
@@ -291,11 +310,20 @@ export class AccountAccessCheckService {
       if (outcome.kind === 'unauthenticated') {
         stage = 'oauth';
         await refresh();
-        stage = 'speech';
+        if (verifyGeneration) {
+        return await runGenerationFallback('Выполнен прямой тест генерации по запросу оператора.');
+      }
+
+      stage = 'speech';
         outcome = await runSpeechHandshake();
       }
 
       if (outcome.kind === 'ready') {
+        if (previous?.reason === 'validation_required' || previous?.reason === 'account_ineligible') {
+          return await runGenerationFallback(
+            'Speech-to-Text ответил 200, но ранее требовалась проверка генерации — выполнен тест генерации.',
+          );
+        }
         return {
           outcome: 'working',
           reason: 'speech_handshake_succeeded',

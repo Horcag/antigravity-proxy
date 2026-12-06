@@ -1,5 +1,5 @@
-import { classifyAxiosFailure } from './clients/upstream-error-classification';
-import type { UpstreamFailureReason } from './clients/upstream-error';
+import { classifyAxiosFailure, extractAccessCheckEvidence } from './clients/upstream-error-classification';
+import { UpstreamRequestError, type UpstreamFailureReason } from './clients/upstream-error';
 import { HttpStatus } from '@nestjs/common';
 
 export const UPSTREAM_STREAM_STATUS_CODES: Readonly<Record<string, HttpStatus>> = {
@@ -18,4 +18,17 @@ export function resolveUpstreamStreamFailureReason(status: number | undefined, p
   if (status === HttpStatus.NOT_FOUND) return 'model_not_found';
   if (status === HttpStatus.TOO_MANY_REQUESTS) return 'rate_limited';
   return 'upstream_error';
+}
+
+export function createUpstreamStreamRequestError(
+  status: number | undefined,
+  retryAfter: string | undefined,
+  payload: unknown,
+): UpstreamRequestError {
+  return new UpstreamRequestError({
+    status,
+    headers: { retryAfter },
+    reason: resolveUpstreamStreamFailureReason(status, payload),
+    accessCheckEvidence: extractAccessCheckEvidence(status, payload),
+  });
 }

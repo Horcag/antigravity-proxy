@@ -85,18 +85,27 @@ const INELIGIBLE_ACCOUNT_REASONS = new Set([
   'RESTRICTED_AGE', 'NON_USER_ACCOUNT', 'DASHER_USER', 'BYOID_USER', 'RESTRICTED_DASHER_USER', 'UNSUPPORTED_TIER',
 ]);
 
-function toSafeGoogleValidationUrl(candidate: unknown): string | undefined {
+export function toSafeGoogleValidationUrl(candidate: unknown): string | undefined {
   if (typeof candidate !== 'string') return undefined;
   const trimmed = candidate.trim();
-  if (!trimmed || trimmed.length > 512) return undefined;
+  if (!trimmed || trimmed.length > 2048) return undefined;
   try {
     const parsed = new URL(trimmed);
     if (parsed.protocol !== 'https:' || parsed.username || parsed.password) return undefined;
     const host = parsed.hostname.toLowerCase();
-    if (host === 'google.com' || host.endsWith('.google.com') || host === 'antigravity.google') {
+    if (host === 'google.com' || host.endsWith('.google.com') || host === 'antigravity.google' || host === 'g.co') {
       return parsed.toString();
     }
   } catch { /* ignore invalid URLs */ }
+  return undefined;
+}
+
+export function extractSafeGoogleValidationUrl(text: string): string | undefined {
+  for (const match of text.matchAll(/https:\/\/[^\s"'<>\\]+/g)) {
+    const cleaned = match[0].replace(/[.,);\]}]+$/, '');
+    const safe = toSafeGoogleValidationUrl(cleaned);
+    if (safe) return safe;
+  }
   return undefined;
 }
 
@@ -191,8 +200,9 @@ export function classifyUpstreamFailure(options: ClassifyFailureOptions): Failur
   if (isTosViolation) {
     statusCode = 403;
     const rpc = rpcStatus || 'PERMISSION_DENIED';
+    const fallbackUrl = validationUrl ?? extractSafeGoogleValidationUrl(errorText);
     return makeEvidence('permission-denied', 'google.tos.violation', source, statusCode, rpc,
-      buildSafeErrorMessage('permission-denied', 'google.tos.violation', rpc, statusCode, 'TOS_VIOLATION'), errorText, false, 'explicit', validationUrl);
+      buildSafeErrorMessage('permission-denied', 'google.tos.violation', rpc, statusCode, 'TOS_VIOLATION'), errorText, false, 'explicit', fallbackUrl);
   }
 
   const isValidationRequired =
@@ -202,7 +212,7 @@ export function classifyUpstreamFailure(options: ClassifyFailureOptions): Failur
   if (isValidationRequired) {
     statusCode = 403;
     const rpc = rpcStatus || 'PERMISSION_DENIED';
-    const fallbackUrl = validationUrl ?? toSafeGoogleValidationUrl(/https:\/\/[^\s"'<>]+/.exec(errorText)?.[0]);
+    const fallbackUrl = validationUrl ?? extractSafeGoogleValidationUrl(errorText);
     return makeEvidence('permission-denied', 'google.account.validation-required', source, statusCode, rpc,
       buildSafeErrorMessage('permission-denied', 'google.account.validation-required', rpc, statusCode, 'VALIDATION_REQUIRED'),
       errorText, false, 'explicit', fallbackUrl);
@@ -210,9 +220,10 @@ export function classifyUpstreamFailure(options: ClassifyFailureOptions): Failur
 
   if (errorInfoReason && INELIGIBLE_ACCOUNT_REASONS.has(errorInfoReason)) {
     const rpc = rpcStatus || 'PERMISSION_DENIED';
+    const fallbackUrl = validationUrl ?? extractSafeGoogleValidationUrl(errorText);
     return makeEvidence('permission-denied', 'google.account.ineligible', source, statusCode >= 400 ? statusCode : 403, rpc,
       buildSafeErrorMessage('permission-denied', 'google.account.ineligible', rpc, statusCode >= 400 ? statusCode : 403, errorInfoReason),
-      errorText, false, 'explicit', validationUrl);
+      errorText, false, 'explicit', fallbackUrl);
   }
 
   const isModelInferencePath = !urlPath || /generateContent|streamGenerateContent|countTokens|embedContent|models\//i.test(urlPath);

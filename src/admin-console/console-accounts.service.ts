@@ -20,7 +20,7 @@ const cpaAccount = z.object({
 @Injectable()
 export class ConsoleAccountsService {
   private readonly accessChecks = new AccountAccessCheckService();
-  checkAccess(id: string) { return this.accessChecks.check(id); }
+  checkAccess(id: string, options?: { verifyGeneration?: boolean }) { return this.accessChecks.check(id, options); }
   checkAllAccess() { return this.accessChecks.checkAll(); }
   constructor(private readonly admin: AdminService, private readonly leases: AccountLeaseService) {}
   private currentConfig() { return getServerConfig() ?? ConfigManager.loadConfig().proxy; }

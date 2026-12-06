@@ -23,7 +23,7 @@ function buildPassiveRecord(
   const previousReason = previous?.reason ?? (baselineBan ? 'tos_violation' : undefined);
   const sameEvidence = !previous || (
     previous.message === probe.message
-    && (['stage', 'model', 'http_status', 'rule_id'] as const).every(
+    && (['stage', 'model', 'http_status', 'rule_id', 'validation_url'] as const).every(
       (key) => previous.evidence[key] === probe.evidence[key],
     )
   );

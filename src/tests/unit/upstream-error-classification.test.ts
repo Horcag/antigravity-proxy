@@ -93,4 +93,33 @@ describe('readUpstreamErrorBody & formatSafeUpstreamErrorDetail', () => {
     expect(error.response.data).toBe(stream);
     expect(formatSafeUpstreamErrorDetail(error)).toBeUndefined();
   });
+
+  it('attaches sanitized accessCheckEvidence with validationUrl on VALIDATION_REQUIRED without retaining rawErrorText', async () => {
+    const validationUrl = 'https://accounts.google.com/signin/continue?sarp=1&token=abc';
+    const body = JSON.stringify({
+      error: {
+        code: 403,
+        status: 'PERMISSION_DENIED',
+        message: 'Verify your account Bearer ya29.secret_123',
+        details: [{
+          '@type': 'type.googleapis.com/google.rpc.ErrorInfo',
+          reason: 'VALIDATION_REQUIRED',
+          metadata: { validation_url: validationUrl },
+        }],
+      },
+    });
+    const error = makeAxiosStreamError(403, Buffer.from(body, 'utf-8'));
+
+    await readUpstreamErrorBody(error);
+    const classified = toGeminiUpstreamRequestError(error);
+
+    expect(classified.status).toBe(403);
+    expect(classified.accessCheckEvidence).toMatchObject({
+      ruleId: 'google.account.validation-required',
+      validationUrl,
+      httpStatus: 403,
+    });
+    expect('rawErrorText' in (classified.accessCheckEvidence ?? {})).toBe(false);
+    expect(JSON.stringify(classified.accessCheckEvidence)).not.toContain('ya29.secret_123');
+  });
 });

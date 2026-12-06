@@ -15,6 +15,7 @@ import {
 } from '@/components/ui/icons';
 import { Input } from '@/components/ui/Input';
 import { Button, Card, ErrorMessage } from './shared';
+import { ExternalLinkWithCopy } from './LinkWithCopy';
 import { api, setCsrf } from './api';
 import { Accounts } from './Accounts';
 import { Projects } from './Projects';
@@ -84,9 +85,10 @@ function Attribution() {
     <Card title="Открытый исходный интерфейс">
       <p>
         Основано на{' '}
-        <a href="https://github.com/BlueSkyXN/CPA-Panel-LTS" target="_blank" rel="noreferrer">
-          BlueSkyXN / CPA Panel LTS
-        </a>
+        <ExternalLinkWithCopy
+          href="https://github.com/BlueSkyXN/CPA-Panel-LTS"
+          label="BlueSkyXN / CPA Panel LTS"
+        />
         , ревизия <code>72247c812be814f2158927c2f8d3ffded7c688c1</code>.
       </p>
       <p>

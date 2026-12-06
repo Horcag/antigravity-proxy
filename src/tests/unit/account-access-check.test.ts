@@ -300,4 +300,48 @@ describe('explicit account access checks (Speech-to-Text handshake + passive liv
     expect(await service.check(account.id)).toMatchObject({ outcome: 'inconclusive', reason: 'account_changed' });
     expect(CloudAccountRepo.getAccessCheck(account.id)).toBeNull();
   });
+
+  it('extracts >512-char Google validation URLs and verifies generation when verifyGeneration or prior validation_required is set', async () => {
+    process.env.PROXY_INTERNAL_BASE_URLS = 'https://probe.example.test/v1internal';
+    const longToken = 'x'.repeat(620);
+    const longUrl = `https://accounts.google.com/signin/continue?sarp=1&rart=${longToken}`;
+    const validationBody = {
+      error: {
+        code: 403,
+        status: 'PERMISSION_DENIED',
+        message: 'Verify your account to continue.',
+        details: [{
+          '@type': 'type.googleapis.com/google.rpc.ErrorInfo',
+          reason: 'VALIDATION_REQUIRED',
+          metadata: { validation_url: longUrl },
+        }],
+      },
+    };
+
+    replyFetch(403, validationBody);
+    const direct = await service.check(account.id, { verifyGeneration: true });
+    expect(probeSpeech).not.toHaveBeenCalled();
+    expect(direct).toMatchObject({
+      outcome: 'inconclusive',
+      reason: 'validation_required',
+      evidence: {
+        stage: 'generation',
+        http_status: 403,
+        rule_id: 'google.account.validation-required',
+        validation_url: longUrl,
+      },
+    });
+
+    // Even if Speech-to-Text returns ready, a previous validation_required must trigger generation check.
+    replySpeech({ kind: 'ready', httpStatus: 200 });
+    replyFetch(403, validationBody);
+    const rechecked = await service.check(account.id);
+    expect(probeSpeech).toHaveBeenCalledTimes(1);
+    expect(rechecked).toMatchObject({
+      outcome: 'inconclusive',
+      reason: 'validation_required',
+      comparison: 'same',
+      evidence: { stage: 'generation', validation_url: longUrl },
+    });
+  });
 });
