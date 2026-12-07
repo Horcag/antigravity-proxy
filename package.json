@@ -38,7 +38,7 @@
     "@fastify/multipart": "^9.4.0",
     "@nestjs/common": "^11.1.18",
     "@nestjs/core": "^11.1.18",
-    "@nestjs/platform-fastify": "^11.1.18",
+    "@nestjs/platform-fastify": "^12.6.3",
     "axios": "^1.15.0",
     "better-sqlite3": "^12.4.6",
     "class-transformer": "^0.5.1",
