@@ -16,3 +16,5 @@ cloud-accounts-export*.json
 .codex/
 .mcp.json
 .agents/
+.agent-work/
+.omx/

@@ -28,6 +28,7 @@ const encodings = [
 ] as const;
 
 const secretConfig = ProxyConfigSchema.parse({
+  native_align_project_context: false,
   api_key: 'fake-main-key',
   admin_api_key: 'fake-admin-key',
   projects: [

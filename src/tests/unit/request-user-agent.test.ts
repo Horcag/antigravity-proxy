@@ -135,7 +135,7 @@ describe('Argon / Hydrogen routing isolation and quota group floors', () => {
         'pro-account',
         {
           account_id: 'pro-account',
-          email: 'inetiki422@gmail.com',
+          email: 'pro-account@example.com',
           access_token: 'tok-pro',
           refresh_token: 'ref-pro',
           token_type: 'Bearer',
@@ -162,7 +162,7 @@ describe('Argon / Hydrogen routing isolation and quota group floors', () => {
         'free-account',
         {
           account_id: 'free-account',
-          email: 'free@gmail.com',
+          email: 'free@example.com',
           access_token: 'tok-free',
           refresh_token: 'ref-free',
           token_type: 'Bearer',

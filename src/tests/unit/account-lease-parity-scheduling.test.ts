@@ -1133,7 +1133,7 @@ describe('AccountLeaseService parity scheduling replay', () => {
         return { ok: false, status: 400 };
       }
       if (url.includes('daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist')) {
-        const authorization = (init?.headers as Record<string, string>).Authorization;
+        const authorization = (init?.headers as Record<string, string> | undefined)?.Authorization;
         if (authorization === 'Bearer access-acc-1') {
           return { ok: false, status: 401 };
         }

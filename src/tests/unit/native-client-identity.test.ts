@@ -29,7 +29,7 @@ describe('NativeClientIdentityTracker', () => {
     const fetchUserInfoEmail = vi.fn(async () => 'should-not-be-called@example.com');
     const tracker = new NativeClientIdentityTracker({ fetchUserInfoEmail, now: () => 1_000_000 });
     const tokens = new Map([
-      ['acc-1', makeToken('acc-1', 'lozzagara78@gmail.com', 'ya29.exact-1', 'proj-1')],
+      ['acc-1', makeToken('acc-1', 'ide-user@example.com', 'ya29.exact-1', 'proj-1')],
       ['acc-2', makeToken('acc-2', 'other@gmail.com', 'ya29.exact-2', 'proj-2')],
     ]);
 
@@ -40,7 +40,7 @@ describe('NativeClientIdentityTracker', () => {
 
     expect(tracker.getSnapshot()).toEqual({
       accountId: 'acc-1',
-      email: 'lozzagara78@gmail.com',
+      email: 'ide-user@example.com',
       detectedAt: 1_000_000,
       source: 'token_match',
     });
@@ -73,7 +73,7 @@ describe('NativeClientIdentityTracker', () => {
 
   it('resolves unseen IDE Bearer token via deduplicated background userinfo and switches automatically on relogin', async () => {
     const fetchUserInfoEmail = vi.fn(async (token: string) => {
-      if (token === 'ya29.ide-first') return 'lozzagara78@gmail.com';
+      if (token === 'ya29.ide-first') return 'ide-user@example.com';
       if (token === 'ya29.ide-second') return 'backup@gmail.com';
       return null;
     });
@@ -83,7 +83,7 @@ describe('NativeClientIdentityTracker', () => {
       now: () => currentNow,
     });
     const tokens = new Map([
-      ['acc-1', makeToken('acc-1', 'lozzagara78@gmail.com', 'proxy-tok-1')],
+      ['acc-1', makeToken('acc-1', 'ide-user@example.com', 'proxy-tok-1')],
       ['acc-2', makeToken('acc-2', 'backup@gmail.com', 'proxy-tok-2')],
     ]);
 

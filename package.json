@@ -5,6 +5,11 @@
   "license": "CC-BY-NC-SA-4.0",
   "private": true,
   "type": "module",
+  "trustedDependencies": [
+    "@parcel/watcher",
+    "better-sqlite3",
+    "esbuild"
+  ],
   "bin": {
     "antigravity-proxy": "./dist/cli.js"
   },
@@ -22,11 +27,11 @@
     "quality:ratchet": "tsx scripts/quality/check-file-size.ts --update-baseline",
     "lint:debt": "tsx scripts/quality/check-debt-baseline.ts",
     "lint": "npm run lint:server && npm --prefix web run lint:agp",
-    "check": "npm run type-check && npm run build && npm run lint && npm test && npm --prefix web run test:agp",
+    "check": "npm run type-check && npm run build && npm run lint && npm test && npm --prefix web run test:agp && cd transport-go && go test ./...",
     "build:server": "tsc -p tsconfig.build.json && tsc-alias -p tsconfig.build.json",
     "build:web": "npm --prefix web run build",
-    "postinstall": "node -e \"if(require('node:fs').existsSync('web/package-lock.json'))require('node:child_process').execFileSync(process.platform==='win32'?'npm.cmd':'npm',['ci','--prefix','web'],{stdio:'inherit',shell:process.platform==='win32'})\"",
-    "lint:server": "eslint . && npm run lint:debt && npm run quality:file-size",
+    "postinstall": "node -e \"const fs=require('node:fs'),cp=require('node:child_process'),ua=process.env.npm_config_user_agent||'';if(ua.startsWith('bun/')&&fs.existsSync('web/bun.lock')){cp.execFileSync('bun',['install','--cwd','web','--frozen-lockfile'],{stdio:'inherit'})}else if(fs.existsSync('web/package-lock.json')){cp.execFileSync(process.platform==='win32'?'npm.cmd':'npm',['ci','--prefix','web'],{stdio:'inherit',shell:process.platform==='win32'})}\"",
+    "lint:server": "oxlint -c .oxlintrc.json --deny-warnings --tsconfig tsconfig.json src scripts && npm run lint:debt && npm run quality:file-size",
     "type-check:server": "tsc --noEmit -p tsconfig.json"
   },
   "dependencies": {
@@ -47,17 +52,14 @@
     "zod": "^4.1.12"
   },
   "devDependencies": {
-    "@eslint/js": "^9.39.0",
     "@types/better-sqlite3": "^7.6.12",
     "@types/lodash-es": "^4.17.12",
     "@types/node": "^24.10.1",
-    "eslint": "^9.39.1",
     "globals": "^16.5.0",
+    "oxlint": "^1.96.0",
     "tsc-alias": "^1.8.16",
     "tsx": "^4.20.6",
     "typescript": "^5.9.3",
-    "@typescript-eslint/parser": "^8.46.3",
-    "typescript-eslint": "^8.46.3",
     "vitest": "^4.1.8"
   }
 }

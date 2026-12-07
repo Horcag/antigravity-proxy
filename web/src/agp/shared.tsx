@@ -1,4 +1,3 @@
-/* eslint-disable react-refresh/only-export-components -- Shared console primitives and hooks intentionally share this adapter module. */
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import { Card } from '@/components/ui/Card';
 import { Button } from '@/components/ui/Button';
@@ -16,7 +15,8 @@ export { Card, Button, display };
 export function useResource<T>(path: string, pollMs?: number) {
   const requestVersion = useRef(0);
   const pending = useRef(false);
-  const [data, setData] = useState<T>();
+  const [resourceState, setResourceState] = useState<{ path: string; value: T }>();
+  const data = resourceState?.path === path ? resourceState.value : undefined;
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
   const [updated, setUpdated] = useState('');
@@ -28,7 +28,7 @@ export function useResource<T>(path: string, pollMs?: number) {
     try {
       const result = await consoleApi<T>(path);
       if (version !== requestVersion.current) return;
-      setData(result);
+      setResourceState({ path, value: result });
       setUpdated(formatSamaraTime(Date.now()));
     } catch (e) {
       if (version === requestVersion.current)
@@ -44,7 +44,6 @@ export function useResource<T>(path: string, pollMs?: number) {
     requestVersion.current++;
   }, []);
   useEffect(() => {
-    setData(undefined);
     void refresh();
     return invalidate;
   }, [refresh, invalidate]);

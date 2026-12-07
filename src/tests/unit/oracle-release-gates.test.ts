@@ -1236,7 +1236,7 @@ describe('Oracle Turn 12 Release Gates Integration', () => {
     expect(parsed.parity_kill_switch).toBe(false);
     expect(parsed.parity_no_go_mismatch_rate).toBe(0.15);
     expect(parsed.parity_no_go_error_rate).toBe(0.4);
-    expect(parsed.scheduling_mode).toBe('cache-first');
+    expect(parsed.scheduling_mode).toBe('earliest-reset');
     expect(parsed.max_concurrency_per_account).toBe(8);
     expect(parsed.max_wait_seconds).toBe(2);
     expect(parsed.preferred_account_id).toBe('');

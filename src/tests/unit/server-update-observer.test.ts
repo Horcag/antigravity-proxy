@@ -48,14 +48,14 @@ describe('server-update-observer', () => {
     expect(isLanguageServerProcess('/path/to/language_server\0--standalone')).toBe(true);
     expect(isLanguageServerProcess('/path/to/language_server.bin\0--standalone')).toBe(true);
     expect(isLanguageServerProcess('/usr/bin/node\0server.js')).toBe(false);
-    expect(isLanguageServerProcess('/home/nikit/.local/bin/agy\0serve')).toBe(false);
+    expect(isLanguageServerProcess('/home/operator/.local/bin/agy\0serve')).toBe(false);
     expect(isLanguageServerProcess('')).toBe(false);
   });
 
   it('correctly detects proxy presence in environment string', () => {
-    expect(hasProxyEnvironment('USER=nikit\0HTTPS_PROXY=http://127.0.0.1:8045\0HOME=/home/nikit')).toBe(true);
-    expect(hasProxyEnvironment('USER=nikit\0https_proxy=http://127.0.0.1:8045\0HOME=/home/nikit')).toBe(true);
-    expect(hasProxyEnvironment('USER=nikit\0SOME_VAR=123\0HOME=/home/nikit')).toBe(false);
+    expect(hasProxyEnvironment('USER=operator\0HTTPS_PROXY=http://127.0.0.1:8045\0HOME=/home/operator')).toBe(true);
+    expect(hasProxyEnvironment('USER=operator\0https_proxy=http://127.0.0.1:8045\0HOME=/home/operator')).toBe(true);
+    expect(hasProxyEnvironment('USER=operator\0SOME_VAR=123\0HOME=/home/operator')).toBe(false);
     expect(hasProxyEnvironment('')).toBe(false);
   });
 
@@ -64,25 +64,25 @@ describe('server-update-observer', () => {
     createMockProc(
       101,
       '/opt/antigravity/bin/language_server.bin\0--standalone',
-      'USER=nikit\0HTTPS_PROXY=http://127.0.0.1:8045\0PATH=/bin',
+      'USER=operator\0HTTPS_PROXY=http://127.0.0.1:8045\0PATH=/bin',
     );
     // PID 102: language_server WITHOUT proxy -> unproxied
     createMockProc(
       102,
-      '/home/nikit/.antigravity-server/bin/2.27.0/language_server.bin\0--standalone',
-      'USER=nikit\0NO_PROXY_HERE=1\0PATH=/bin',
+      '/home/operator/.antigravity-server/bin/2.27.0/language_server.bin\0--standalone',
+      'USER=operator\0NO_PROXY_HERE=1\0PATH=/bin',
     );
     // PID 103: unrelated node process without proxy -> ignored
     createMockProc(
       103,
       '/usr/bin/node\0cli.js',
-      'USER=nikit\0PATH=/bin',
+      'USER=operator\0PATH=/bin',
     );
     // PID 104: language_server with lowercase https_proxy -> compliant
     createMockProc(
       104,
       '/opt/antigravity/bin/language_server\0--standalone',
-      'USER=nikit\0https_proxy=http://127.0.0.1:8045\0PATH=/bin',
+      'USER=operator\0https_proxy=http://127.0.0.1:8045\0PATH=/bin',
     );
 
     const unproxied = scanUnproxiedLanguageServerProcesses(mockProcDir);
@@ -92,8 +92,8 @@ describe('server-update-observer', () => {
   it('terminates unproxied language_server processes with SIGTERM', () => {
     createMockProc(
       201,
-      '/home/nikit/.antigravity-server/bin/2.27.0/language_server.bin\0--standalone',
-      'USER=nikit\0PATH=/bin',
+      '/home/operator/.antigravity-server/bin/2.27.0/language_server.bin\0--standalone',
+      'USER=operator\0PATH=/bin',
     );
     const mockKill = vi.fn();
 
@@ -116,8 +116,8 @@ describe('server-update-observer', () => {
     // Create running unproxied process
     createMockProc(
       301,
-      '/home/nikit/.antigravity-server/bin/2.28.0/language_server\0--standalone',
-      'USER=nikit\0PATH=/bin',
+      '/home/operator/.antigravity-server/bin/2.28.0/language_server\0--standalone',
+      'USER=operator\0PATH=/bin',
     );
     const mockKill = vi.fn();
 
