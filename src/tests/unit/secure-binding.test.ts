@@ -24,7 +24,7 @@ describe('remote binding security', () => {
     await expect(
       bootstrapNestServer({
         ...DEFAULT_PROXY_CONFIG,
-        host: '100.110.245.111',
+        host: '100.64.0.10',
         api_key: '',
         admin_api_key: '',
       }),
@@ -36,7 +36,7 @@ describe('remote binding security', () => {
     await expect(
       bootstrapNestServer({
         ...DEFAULT_PROXY_CONFIG,
-        host: '100.110.245.111',
+        host: '100.64.0.10',
         api_key: 'same-key',
         admin_api_key: 'same-key',
       }),

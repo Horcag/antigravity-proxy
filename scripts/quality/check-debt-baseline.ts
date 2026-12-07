@@ -1,9 +1,12 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import * as tsParser from '@typescript-eslint/parser';
+import ts from 'typescript';
 
 const projectRoot = process.cwd();
-const eslintConfigPath = path.join(projectRoot, 'eslint.config.mjs');
+const oxlintConfigPaths = [
+  path.join(projectRoot, '.oxlintrc.json'),
+  path.join(projectRoot, 'web', '.oxlintrc.json'),
+];
 const sourceRoots = ['src', 'scripts'];
 const ignoredDirectories = new Set([
   'node_modules',
@@ -22,22 +25,21 @@ const ignoredFiles = new Set<string>([
 // Legacy allowlist for inline debt rule disables (currently empty - 0 tech debt allowed)
 const allowedInlineDebtDisableFiles = new Set<string>([]);
 
-function checkEslintConfig(): string[] {
+function checkLinterConfig(): string[] {
   const violations: string[] = [];
-  if (!fs.existsSync(eslintConfigPath)) {
-    violations.push('eslint.config.mjs not found');
-    return violations;
-  }
+  const disabledDebtRulePattern = /(?:complexity|max-lines|max-params)['"]?\s*:\s*['"]off/u;
 
-  const eslintConfig = fs.readFileSync(eslintConfigPath, 'utf8');
-  const disabledDebtRulePattern = /(?:complexity|max-lines|max-params)['"]?:\s*['"]off/u;
+  for (const configPath of oxlintConfigPaths) {
+    const label = path.relative(projectRoot, configPath).replaceAll('\\', '/');
+    if (!fs.existsSync(configPath)) {
+      violations.push(`${label} not found`);
+      continue;
+    }
 
-  if (disabledDebtRulePattern.test(eslintConfig)) {
-    violations.push('eslint.config.mjs contains globally disabled architecture debt rules (complexity, max-lines, max-params)');
-  }
-
-  if (!eslintConfig.includes('noInlineConfig: true')) {
-    violations.push('eslint.config.mjs must enforce linterOptions.noInlineConfig: true');
+    const content = fs.readFileSync(configPath, 'utf8');
+    if (disabledDebtRulePattern.test(content)) {
+      violations.push(`${label} contains globally disabled architecture debt rules (complexity, max-lines, max-params)`);
+    }
   }
 
   return violations;
@@ -68,24 +70,41 @@ export interface ExtractedComment {
 }
 
 export function extractCommentsFromContent(content: string, filePath?: string): ExtractedComment[] {
-  try {
-    const ast = tsParser.parse(content, {
-      comment: true,
-      tokens: true,
-      loc: true,
-      range: true,
-      jsx: true,
-      filePath: filePath || 'temp.tsx',
-    });
-
-    return (ast.comments || []).map((c) => ({
-      type: c.type === 'Line' ? 'line' : 'block',
-      text: c.type === 'Line' ? `//${c.value}` : `/*${c.value}*/`,
-      line: c.loc.start.line,
-    }));
-  } catch (cause: unknown) {
-    throw new Error(`Debt audit could not parse ${filePath ?? '<input>'}`, { cause });
+  const name = filePath || 'temp.tsx';
+  const kind = name.endsWith('.ts') || name.endsWith('.mts') || name.endsWith('.cts')
+    ? ts.ScriptKind.TS
+    : ts.ScriptKind.TSX;
+  const sourceFile = ts.createSourceFile(name, content, ts.ScriptTarget.Latest, true, kind) as ts.SourceFile & {
+    parseDiagnostics?: ts.DiagnosticWithLocation[];
+  };
+  if (sourceFile.parseDiagnostics && sourceFile.parseDiagnostics.length > 0) {
+    throw new Error(`Debt audit could not parse ${filePath ?? '<input>'}`);
   }
+
+  const seen = new Map<number, ExtractedComment>();
+  const addRanges = (ranges: ts.CommentRange[] | undefined) => {
+    if (!ranges) return;
+    for (const range of ranges) {
+      if (seen.has(range.pos)) continue;
+      const line = sourceFile.getLineAndCharacterOfPosition(range.pos).line + 1;
+      seen.set(range.pos, {
+        type: range.kind === ts.SyntaxKind.SingleLineCommentTrivia ? 'line' : 'block',
+        text: content.slice(range.pos, range.end),
+        line,
+      });
+    }
+  };
+
+  const visit = (node: ts.Node) => {
+    addRanges(ts.getLeadingCommentRanges(content, node.getFullStart()));
+    addRanges(ts.getTrailingCommentRanges(content, node.getEnd()));
+    for (const child of node.getChildren(sourceFile)) {
+      visit(child);
+    }
+  };
+  visit(sourceFile);
+
+  return [...seen.entries()].sort((a, b) => a[0] - b[0]).map((entry) => entry[1]);
 }
 
 export interface DebtViolation {
@@ -114,18 +133,18 @@ export function findDebtViolations(): DebtViolation[] {
       const comments = extractCommentsFromContent(content, relativePath);
 
       for (const comment of comments) {
-        // 1. Forbid inline ESLint configuration comments (e.g. /* eslint "rule": "off" */ or /* eslint-env */)
-        if (/\/\*\s*eslint\b(?!\s*-(?:disable|enable))/i.test(comment.text)) {
+        // 1. Forbid inline linter configuration comments (e.g. /* eslint "rule": "off" */ or /* oxlint ... */)
+        if (/\/\*\s*(?:eslint|oxlint)\b(?!\s*-(?:disable|enable))/i.test(comment.text)) {
           violations.push({
             file: relativePath,
             line: comment.line,
             type: 'inline-config-forbidden',
-            message: `${relativePath}:${comment.line} Inline ESLint rule configuration (/* eslint ... */) is forbidden. Configure rules in eslint.config.mjs.`,
+            message: `${relativePath}:${comment.line} Inline linter rule configuration is forbidden. Configure rules in .oxlintrc.json.`,
           });
         }
 
-        // 2. Check eslint-disable directives (handles single-line and multi-line comments)
-        const disableMatch = /(?:\/\/|\/\*)\s*eslint-disable(?:-next-line|-line)?\s*([\s\S]*?)(?:\*\/|$)/u.exec(comment.text);
+        // 2. Check eslint-disable / oxlint-disable directives
+        const disableMatch = /(?:\/\/|\/\*)\s*(?:eslint|oxlint)-disable(?:-next-line|-line)?\s*([\s\S]*?)(?:\*\/|$)/u.exec(comment.text);
         if (disableMatch) {
           const rest = disableMatch[1].trim();
           if (!rest.includes('--')) {
@@ -133,20 +152,19 @@ export function findDebtViolations(): DebtViolation[] {
               file: relativePath,
               line: comment.line,
               type: 'missing-disable-reason',
-              message: `${relativePath}:${comment.line} eslint-disable must specify rule names and an explanation (-- <reason>)`,
+              message: `${relativePath}:${comment.line} Linter disable must specify rule names and an explanation (-- <reason>)`,
             });
           } else {
             const [rulesPart, ...reasonParts] = rest.split('--');
             const rules = rulesPart.split(/[\s,]+/).map((r) => r.trim()).filter(Boolean);
             const reason = reasonParts.join('--').trim();
 
-            // Blanket disable without rule names is forbidden
             if (rules.length === 0) {
               violations.push({
                 file: relativePath,
                 line: comment.line,
                 type: 'blanket-disable-forbidden',
-                message: `${relativePath}:${comment.line} Blanket eslint-disable without specific rule names is forbidden. Specific rules must be named before '-- <reason>'.`,
+                message: `${relativePath}:${comment.line} Blanket linter disable without specific rule names is forbidden. Specific rules must be named before '-- <reason>'.`,
               });
             } else {
               for (const rule of rules) {
@@ -166,7 +184,7 @@ export function findDebtViolations(): DebtViolation[] {
                 file: relativePath,
                 line: comment.line,
                 type: 'missing-disable-reason',
-                message: `${relativePath}:${comment.line} eslint-disable must include an explanation (-- <reason>)`,
+                message: `${relativePath}:${comment.line} Linter disable must include an explanation (-- <reason>)`,
               });
             }
           }
@@ -193,7 +211,7 @@ export function findDebtViolations(): DebtViolation[] {
 
 export function runDebtCheck(): number {
   try {
-    const configViolations = checkEslintConfig();
+    const configViolations = checkLinterConfig();
     const fileViolations = findDebtViolations();
     const allViolations = [...configViolations, ...fileViolations.map((v) => v.message)];
 

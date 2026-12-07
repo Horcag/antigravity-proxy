@@ -55,7 +55,7 @@ export class AccountLeaseConfigPolicy {
 
   private getSchedulingMode(): AccountLeaseSelectionMode {
     const config = getServerConfig();
-    const mode = (config?.scheduling_mode ?? 'cache-first').toLowerCase();
+    const mode = (config?.scheduling_mode ?? 'earliest-reset').toLowerCase();
     if (
       mode === 'cache-first' ||
       mode === 'performance-first' ||
@@ -64,7 +64,7 @@ export class AccountLeaseConfigPolicy {
     ) {
       return mode;
     }
-    return 'cache-first';
+    return 'earliest-reset';
   }
 
   private getMaxWaitDurationMs(): number {

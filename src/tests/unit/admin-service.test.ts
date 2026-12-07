@@ -237,7 +237,7 @@ describe('AdminService', () => {
         is_active: false,
       }),
     );
-    expect((addAccount.mock.calls[1]?.[0] as CloudAccount).id).not.toBe('existing-id');
+    expect((addAccount.mock.calls[1]?.[0] as CloudAccount | undefined)?.id).not.toBe('existing-id');
 
     const { loadAccounts, reloadAllAccounts } = (service as any).accountLeaseService;
     expect(loadAccounts).toHaveBeenCalledOnce();
