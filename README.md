@@ -6,6 +6,16 @@ when an upstream account hits `429`, `RESOURCE_EXHAUSTED`, or quota-exhausted re
 This repo is intentionally independent of Antigravity, Electron, OpenClaw, WSL session state, and
 the original application database. Existing account exports are imported through stdin.
 
+> [!WARNING]
+> **Do not use this proxy as an API.** Using the HTTP compatibility API endpoints
+> (`/v1/*`, `/v1beta/*`, OpenAI/Anthropic/Gemini-compatible routes) from external tools, scripts, or
+> third-party clients can trigger **Google account bans / ToS suspensions**.
+>
+> Use `antigravity-proxy` strictly in **native Antigravity IDE / Language Server CONNECT-relay mode**.
+> For this reason, the HTTP compatibility API is **disabled by default** (`http_api_enabled: false`,
+> `AG_PROXY_HTTP_API_ENABLED=false`). Do not re-enable it unless you fully understand and accept the
+> ban risk.
+
 ## Status
 
 Current surface:
@@ -253,7 +263,13 @@ plaintext JSON.
 
 ## API
 
-Proxy requests use `AG_PROXY_API_KEY`:
+> [!WARNING]
+> **HTTP compatibility API routes (`/v1/*`, `/v1beta/*`) are disabled by default** (`http_api_enabled: false`)
+> and **must not be used as a general API** — routing non-native API traffic through Antigravity OAuth
+> accounts can result in **account bans / ToS suspensions**. Only admin endpoints (`/admin/*`) and
+> native Antigravity CONNECT traffic are intended for normal operation.
+
+Proxy requests use `AG_PROXY_API_KEY` (only when `http_api_enabled` / `AG_PROXY_HTTP_API_ENABLED=true` is explicitly enabled at your own risk):
 
 ```bash
 curl http://127.0.0.1:8045/v1/models \

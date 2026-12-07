@@ -4,7 +4,7 @@ import { recordPassiveAccessCheckFailure, recordPassiveAccessCheckSuccess } from
 import { observedModelIdentifier } from '../../../observability/metadata';
 import http from 'node:http';
 import http2 from 'node:http2';
-import { openUpstreamHttpsRequest, type UpstreamHttpsRequestOptions } from './go-upstream-transport';
+import { dispatchUpstreamHttpsCall } from './cloudcode-upstream-call';
 import crypto from 'node:crypto';
 import zlib from 'node:zlib';
 import type { Readable } from 'node:stream';
@@ -1399,112 +1399,9 @@ export class CloudCodeFailoverGateway {
     bodyStream: http.IncomingMessage;
     bufferedBody?: Buffer;
   }> {
-    return new Promise((resolve, reject) => {
-      const now = Date.now();
-      const remainingDeadlineMs = deadlineAt ? deadlineAt - now : 60000;
-      if (remainingDeadlineMs <= 0) {
-        reject(new Error('Upstream attempt deadline exceeded before start'));
-        return;
-      }
-      // When alternative accounts are available in the pool, fail fast on hanging upstream.
-      const defaultAttemptTimeoutMs = hasAlternativeAccounts ? 60000 : 90000;
-      const attemptTimeoutMs = Math.min(defaultAttemptTimeoutMs, remainingDeadlineMs);
-      const options: UpstreamHttpsRequestOptions = {
-        hostname: upstreamHost, port: 443, path: url, method, headers,
-        timeout: 300000, transportKey, upstreamProxy,
-      };
-      let settled = false, deadlineTimer: NodeJS.Timeout | null = null, upstreamResRef: http.IncomingMessage | null = null;
-      const cleanupCall = () => { if (deadlineTimer) { clearTimeout(deadlineTimer); deadlineTimer = null; } };
-      const upstreamReq = openUpstreamHttpsRequest(options, (upstreamRes) => {
-        upstreamResRef = upstreamRes;
-        const statusCode = upstreamRes.statusCode || 200;
-        // If error status, buffer entire error body before deciding (bounded to 1 MiB)
-        if (statusCode >= 400) {
-          const chunks: Buffer[] = [];
-          let totalBytes = 0;
-          let bodyTruncated = false;
-          const MAX_ERROR_BODY_BYTES = 1024 * 1024;
-          upstreamRes.on('data', (c) => {
-            const buf = Buffer.isBuffer(c) ? c : Buffer.from(c);
-            totalBytes += buf.length;
-            if (totalBytes <= MAX_ERROR_BODY_BYTES) {
-              chunks.push(buf);
-            } else {
-              bodyTruncated = true;
-            }
-          });
-          upstreamRes.on('end', () => {
-            if (settled) return;
-            settled = true;
-            cleanupCall();
-            let finalBody = Buffer.concat(chunks);
-            const resHeaders = { ...upstreamRes.headers };
-            if (bodyTruncated) {
-              delete resHeaders['content-encoding'];
-              finalBody = encodeErrorBody({
-                code: statusCode,
-                message: 'Upstream error response exceeded 1 MiB budget and was truncated.',
-              });
-              resHeaders['content-type'] = 'application/json; charset=utf-8';
-              resHeaders['content-length'] = String(finalBody.length);
-            } else if (resHeaders['content-length'] !== undefined) {
-              resHeaders['content-length'] = String(finalBody.length);
-            }
-            resolve({
-              statusCode,
-              headers: resHeaders,
-              bodyStream: upstreamRes,
-              bufferedBody: finalBody,
-            });
-          });
-          upstreamRes.on('error', (err) => {
-            if (settled) return;
-            settled = true;
-            cleanupCall();
-            reject(err);
-          });
-        } else {
-          // Success status: stream directly
-          // Response headers arrived - clear attempt deadline timer so streaming is not aborted!
-          if (settled) return;
-          settled = true;
-          cleanupCall();
-          resolve({
-            statusCode,
-            headers: upstreamRes.headers,
-            bodyStream: upstreamRes,
-          });
-        }
-      });
-      onReqCreated?.(upstreamReq);
-      // Inactivity timeout
-      upstreamReq.on('timeout', () => {
-        upstreamReq.destroy(new Error('Upstream socket inactivity timeout after 300s'));
-      });
-      // Overall attempt absolute deadline timer
-      deadlineTimer = setTimeout(() => {
-        cleanupCall();
-        const timeoutErr = new Error(`Upstream attempt deadline exceeded after ${attemptTimeoutMs}ms`);
-        upstreamReq.destroy(timeoutErr);
-        if (upstreamResRef && !(upstreamResRef as any).destroyed) {
-          (upstreamResRef as any).destroy(timeoutErr);
-        }
-        if (!settled) {
-          settled = true;
-          reject(timeoutErr);
-        }
-      }, attemptTimeoutMs);
-      upstreamReq.on('error', (err) => {
-        if (settled) return;
-        settled = true;
-        cleanupCall();
-        reject(err);
-      });
-      if (payload.length > 0) {
-        upstreamReq.write(payload);
-      }
-      upstreamReq.end();
-    });
+    return dispatchUpstreamHttpsCall(
+      method, url, headers, payload, upstreamHost, onReqCreated, deadlineAt, hasAlternativeAccounts, transportKey, upstreamProxy,
+    );
   }
   public createRelayCompletionPromise(
     req: http.IncomingMessage | http2.Http2ServerRequest,
