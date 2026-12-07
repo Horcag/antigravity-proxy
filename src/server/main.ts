@@ -7,6 +7,7 @@ import { AppModule } from './app.module';
 import { logger } from '../shared/logging/logger';
 import { AccountLeaseService } from '../modules/proxy-gateway/server/account-lease.service';
 import { ConnectIngressService } from '../modules/proxy-gateway/server/connect-ingress.service';
+import { startGoUpstreamTransport, stopGoUpstreamTransport } from '../modules/proxy-gateway/server/go-upstream-transport';
 import { configureRequestHistory } from '../observability/request-history';
 import { installDashboardHooks } from '../dashboard/request-journal';
 import { installProjectContextHook } from '../modules/proxy-gateway/server/request-project-context';
@@ -71,6 +72,7 @@ async function cleanupFailedServerStart() {
     }
     connectIngress = null;
   }
+  await stopGoUpstreamTransport();
 
   if (!app) {
     return;
@@ -144,6 +146,9 @@ export async function bootstrapNestServer(config: ProxyConfig): Promise<NestServ
 
   try {
     releaseAdmission().prepareStart();
+    if (process.env.VITEST !== 'true' && process.env.NODE_ENV !== 'test') {
+      await startGoUpstreamTransport();
+    }
     app = await NestFactory.create<NestFastifyApplication>(AppModule, new FastifyAdapter(), {
       logger: ['error', 'warn', 'log'],
     });
@@ -165,7 +170,9 @@ export async function bootstrapNestServer(config: ProxyConfig): Promise<NestServ
     }
     connectIngress = new ConnectIngressService(accountLeaseService);
     connectIngress.attach(rawHttpServer);
-    compatibilityListeners = await openCompatibilityListeners(rawHttpServer, config.compatibility_ports ?? []);
+    compatibilityListeners = config.http_api_enabled
+      ? await openCompatibilityListeners(rawHttpServer, config.compatibility_ports ?? [])
+      : [];
     admission.start();
 
     logger.info(`NestJS Proxy Server running on http://${host}:${port}`);
@@ -216,6 +223,7 @@ export async function stopNestServer(): Promise<boolean> {
     }
     connectIngress = null;
   }
+  await stopGoUpstreamTransport();
 
   if (app) {
     try {

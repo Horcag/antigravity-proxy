@@ -4,6 +4,7 @@ import crypto from 'node:crypto';
 import { CloudAccount } from '@/modules/cloud-account/types';
 import { calculateRetryDelay, sleep } from '../antigravity/retry-utils';
 import { UpstreamRequestError } from './clients/upstream-error';
+import { recordPassiveAccessCheckFailure } from '../../../admin-console/passive-access-check';
 import { proxyModelAvailabilityStore } from './proxy-model-availability-store';
 import { isStrictAuthenticationFailure } from '@/modules/cloud-account/services/strict-authentication-classifier';
 import { RateLimitReason } from './rate-limit-tracker';
@@ -384,6 +385,9 @@ export class ProxyRetryPolicy {
     if (retryState) this.abortAffinityPlacement(retryState);
     this.accountLeaseService.recordParityError();
     if (error instanceof UpstreamRequestError) {
+      if (error.accessCheckEvidence) {
+        recordPassiveAccessCheckFailure(accountId, model, error.accessCheckEvidence);
+      }
       const status = error.status;
       if (error.reason === 'tos_violation') {
         if (retryState) retryState.migrationAuthorization = undefined;

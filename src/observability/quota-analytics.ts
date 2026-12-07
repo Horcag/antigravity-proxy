@@ -214,7 +214,20 @@ export function computeQuotaAnalytics(input: ComputeQuotaAnalyticsInput): QuotaA
   const tierCounts = new Map<string, number>();
   const weeklyPcts: number[] = [];
   const fiveHPcts: number[] = [];
-  const futureResets: string[] = [];
+  const futureResets: Array<{ resetTime: string; resetMs: number; accountLabel: string }> = [];
+
+  const pickEarliestFutureReset = (snaps: QuotaSnapshotRow[], afterMs: number): string | null => {
+    let best: { resetTime: string; resetMs: number } | null = null;
+    for (const snap of snaps) {
+      if (!snap.reset_time) continue;
+      const ms = Date.parse(snap.reset_time);
+      if (!Number.isFinite(ms) || ms <= afterMs) continue;
+      if (!best || ms < best.resetMs || (ms === best.resetMs && snap.reset_time < best.resetTime)) {
+        best = { resetTime: snap.reset_time, resetMs: ms };
+      }
+    }
+    return best?.resetTime ?? null;
+  };
 
   const byAccount: AccountQuotaCostRow[] = eligibleAccounts.map((acc) => {
     const tierName = acc.subscription_tier ?? 'Неизвестно';
@@ -229,15 +242,18 @@ export function computeQuotaAnalytics(input: ComputeQuotaAnalyticsInput): QuotaA
     const hSnaps = currentSnaps.filter((s) => s.window === '5h');
     const weeklyPct = wSnaps.length ? round1((wSnaps.reduce((a, b) => a + b.remaining_fraction, 0) / wSnaps.length) * 100) : null;
     const fiveHPct = hSnaps.length ? round1((hSnaps.reduce((a, b) => a + b.remaining_fraction, 0) / hSnaps.length) * 100) : null;
-    const wReset = wSnaps.map((s) => s.reset_time).filter((v): v is string => Date.parse(v ?? '') > asOfMs).sort()[0] ?? null;
-    const hReset = hSnaps.map((s) => s.reset_time).filter((v): v is string => Date.parse(v ?? '') > asOfMs).sort()[0] ?? null;
+    const wReset = pickEarliestFutureReset(wSnaps, asOfMs);
+    const hReset = pickEarliestFutureReset(hSnaps, asOfMs);
     const latestMs = accSnaps.reduce((mx, s) => Math.max(mx, s.observed_ms), 0);
     const stale = !(input.window === '5h' ? hSnaps : wSnaps).length;
     if (stale) staleCount += 1;
     if (weeklyPct !== null) weeklyPcts.push(weeklyPct);
     if (fiveHPct !== null) fiveHPcts.push(fiveHPct);
     const targetReset = input.window === '5h' ? hReset : wReset;
-    if (targetReset && Date.parse(targetReset) > input.nowMs) futureResets.push(targetReset);
+    const targetResetMs = targetReset ? Date.parse(targetReset) : NaN;
+    if (targetReset && Number.isFinite(targetResetMs) && targetResetMs > input.nowMs) {
+      futureResets.push({ resetTime: targetReset, resetMs: targetResetMs, accountLabel: acc.label });
+    }
 
     const aStats = agg.accAgg.get(acc.id);
     const aDrain = intervals
@@ -259,7 +275,9 @@ export function computeQuotaAnalytics(input: ComputeQuotaAnalyticsInput): QuotaA
   const pool5hPct = fiveHPcts.length ? round1(fiveHPcts.reduce((a, b) => a + b, 0) / fiveHPcts.length) : null;
   const selectedPoolPct = input.window === '5h' ? pool5hPct : poolWeeklyPct;
   const selectedPcts = input.window === '5h' ? fiveHPcts : weeklyPcts;
-  const nearestReset = futureResets.sort()[0] ?? null;
+  futureResets.sort((a, b) => a.resetMs - b.resetMs || a.accountLabel.localeCompare(b.accountLabel));
+  const nearestReset = futureResets[0]?.resetTime ?? null;
+  const nearestResetAccountLabel = futureResets[0]?.accountLabel ?? null;
   const avgAccountDrainPct = eligibleAccounts.length > 0 ? currentEff.sample_drain_pct / Math.max(1, eligibleAccounts.length) : 0;
   const pctPerActiveHour = active.active_hours > 0 && avgAccountDrainPct > 0 ? round4(avgAccountDrainPct / active.active_hours) : null;
   const runwayActiveHours = selectedPoolPct !== null && pctPerActiveHour && pctPerActiveHour > 0 ? round1(selectedPoolPct / pctPerActiveHour) : null;
@@ -294,7 +312,8 @@ export function computeQuotaAnalytics(input: ComputeQuotaAnalyticsInput): QuotaA
       roi_ratio: periodSubUsd && periodSubUsd > 0 ? round4(agg.totalApiUsd / periodSubUsd) : null,
       pool_weekly_pct: poolWeeklyPct, pool_5h_pct: pool5hPct,
       pool_account_equivalents: round4(selectedPcts.reduce((sum, pct) => sum + pct, 0) / 100),
-      eligible_accounts: eligibleAccounts.length, stale_accounts: staleCount, nearest_reset_time: nearestReset,
+      eligible_accounts: eligibleAccounts.length, stale_accounts: staleCount,
+      nearest_reset_time: nearestReset, nearest_reset_account_label: nearestResetAccountLabel,
       elapsed_window_pct: pace.elapsed_window_pct, pace_delta_pct: pace.pace_delta_pct, pace_status: pace.pace_status,
       active_minutes: active.active_minutes, active_hours: active.active_hours, wall_hours: active.wall_hours,
       active_share_pct: active.active_share_pct, burst_count: active.burst_count,

@@ -56,7 +56,12 @@ export class AccountLeaseConfigPolicy {
   private getSchedulingMode(): AccountLeaseSelectionMode {
     const config = getServerConfig();
     const mode = (config?.scheduling_mode ?? 'cache-first').toLowerCase();
-    if (mode === 'cache-first' || mode === 'performance-first' || mode === 'balance') {
+    if (
+      mode === 'cache-first' ||
+      mode === 'performance-first' ||
+      mode === 'balance' ||
+      mode === 'earliest-reset'
+    ) {
       return mode;
     }
     return 'cache-first';

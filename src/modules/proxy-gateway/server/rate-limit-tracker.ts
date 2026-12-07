@@ -10,8 +10,10 @@ export enum RateLimitReason {
 }
 
 interface RateLimitInfo {
+  recordedAt: number;
   resetTimeMs: number;
   retryAfterSec: number;
+  hasRetryAfterHeader?: boolean;
   reason: RateLimitReason;
   model?: string;
 }
@@ -31,11 +33,6 @@ type FailureCountEntry = {
 
 interface GoogleErrorDetail {
   reason?: string;
-  retryDelay?: string;
-  metadata?: {
-    quotaResetDelay?: string;
-    retryDelay?: string;
-  };
 }
 
 interface ParsedGoogleErrorBody {
@@ -123,14 +120,6 @@ function parseDurationToMilliseconds(text: string): number | null {
   }
 
   return Math.min(Math.round(totalMs), MAX_RETRY_DELAY_MS);
-}
-
-function parseDurationToSeconds(text: string): number | null {
-  const milliseconds = parseDurationToMilliseconds(text);
-  if (milliseconds === null || milliseconds <= 0) {
-    return null;
-  }
-  return Math.ceil(milliseconds / 1000);
 }
 
 function tryParseGoogleErrorBody(body: string | undefined): ParsedGoogleErrorBody | null {
@@ -282,6 +271,15 @@ export function shouldGraceRetry(delayMs: number): boolean {
   return delayMs > 0 && delayMs <= GRACE_RETRY_WINDOW_MS;
 }
 
+function parseRetryAfterHeader(retryAfter: string | undefined, now: number): number | undefined {
+  const raw = retryAfter?.trim();
+  if (!raw) return undefined;
+  const seconds = Number(raw);
+  if (Number.isFinite(seconds) && seconds > 0) return Math.max(2, Math.ceil(seconds));
+  const delay = Math.ceil((Date.parse(raw) - now) / 1000);
+  return delay > 0 ? Math.max(2, delay) : undefined;
+}
+
 export class RateLimitTracker {
   private readonly lockoutByKey = new Map<string, RateLimitInfo>();
   private readonly failureCounts = new Map<string, FailureCountEntry>();
@@ -361,9 +359,11 @@ export class RateLimitTracker {
     reason: RateLimitReason,
     model?: string,
   ): void {
-    const retryAfterSec = Math.max(2, Math.ceil((resetTimeMs - Date.now()) / 1000));
+    const recordedAt = Date.now();
+    const retryAfterSec = Math.max(2, Math.ceil((resetTimeMs - recordedAt) / 1000));
     const key = !isEmpty(model?.trim() ?? '') ? this.buildLockoutKey(accountId, model) : accountId;
     this.lockoutByKey.set(key, {
+      recordedAt,
       resetTimeMs,
       retryAfterSec,
       reason,
@@ -377,6 +377,13 @@ export class RateLimitTracker {
 
   clearModel(accountId: string, model: string): boolean {
     return this.lockoutByKey.delete(this.buildLockoutKey(accountId, model));
+  }
+
+  clearStaleQuotaLockout(accountId: string, model: string, recordedBefore: number): void {
+    const key = this.buildLockoutKey(accountId, model);
+    const lockout = this.lockoutByKey.get(key);
+    if (lockout?.reason === RateLimitReason.QuotaExhausted && !lockout.hasRetryAfterHeader &&
+      lockout.recordedAt <= recordedBefore) this.lockoutByKey.delete(key);
   }
 
   clearAll(): number {
@@ -456,10 +463,11 @@ export class RateLimitTracker {
       [404, 429, 500, 503, 529].includes(status) || (status === 403 && reason === RateLimitReason.QuotaExhausted);
     if (!isAllowed) return null;
 
-    const retryAfterSec = this.computeRetryAfterSeconds({
+    const recordedAt = Date.now();
+    const headerDelay = parseRetryAfterHeader(params.retryAfter, recordedAt);
+    const retryAfterSec = headerDelay ?? this.computeRetryAfterSeconds({
       reason,
       status,
-      retryAfter: params.retryAfter,
       body: params.body,
       accountId: params.accountId,
       model: params.model,
@@ -467,9 +475,11 @@ export class RateLimitTracker {
     });
 
     const info: RateLimitInfo = {
+      recordedAt,
       reason,
       retryAfterSec,
-      resetTimeMs: Date.now() + retryAfterSec * 1000,
+      resetTimeMs: recordedAt + retryAfterSec * 1000,
+      hasRetryAfterHeader: headerDelay !== undefined,
       model: params.model,
     };
 
@@ -548,28 +558,11 @@ export class RateLimitTracker {
   private computeRetryAfterSeconds(params: {
     reason: RateLimitReason;
     status: number;
-    retryAfter?: string;
     body?: string;
     accountId: string;
     model?: string;
     backoffSteps: number[];
   }): number {
-    const headerRetryRaw = params.retryAfter?.trim() ?? '';
-    if (headerRetryRaw !== '') {
-      const headerRetry = Number(headerRetryRaw);
-      if (!Number.isNaN(headerRetry) && Number.isFinite(headerRetry) && headerRetry > 0) {
-        return Math.max(2, Math.ceil(headerRetry));
-      }
-
-      const headerRetryAt = Date.parse(headerRetryRaw);
-      if (Number.isFinite(headerRetryAt)) {
-        const retryAfterSec = Math.ceil((headerRetryAt - Date.now()) / 1000);
-        if (retryAfterSec > 0) {
-          return Math.max(2, retryAfterSec);
-        }
-      }
-    }
-
     const bodyRetry = this.parseRetryAfterSecondsFromBody(params.body);
     if (bodyRetry !== null) {
       return Math.max(2, Math.ceil(bodyRetry));
@@ -619,33 +612,6 @@ export class RateLimitTracker {
     }
 
     const parsedBody = tryParseGoogleErrorBody(body);
-    const details = Array.isArray(parsedBody?.error?.details) ? parsedBody.error.details : [];
-    for (const detail of details) {
-      if (isString(detail.retryDelay) && !isEmpty(detail.retryDelay.trim())) {
-        const parsedDelay = parseDurationToSeconds(detail.retryDelay);
-        if (parsedDelay !== null) {
-          return parsedDelay;
-        }
-      }
-
-      if (isString(detail.metadata?.retryDelay) && !isEmpty(detail.metadata.retryDelay.trim())) {
-        const parsedDelay = parseDurationToSeconds(detail.metadata.retryDelay);
-        if (parsedDelay !== null) {
-          return parsedDelay;
-        }
-      }
-
-      if (
-        isString(detail.metadata?.quotaResetDelay) &&
-        !isEmpty(detail.metadata.quotaResetDelay.trim())
-      ) {
-        const parsedDelay = parseDurationToSeconds(detail.metadata.quotaResetDelay);
-        if (parsedDelay !== null) {
-          return parsedDelay;
-        }
-      }
-    }
-
     const retryAfter = parsedBody?.error?.retry_after;
     if (isNumber(retryAfter) && retryAfter > 0) {
       return Math.ceil(retryAfter);

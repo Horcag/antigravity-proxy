@@ -17,6 +17,7 @@ import { ConsoleConfigService } from '@/admin-console/console-config.service';
 import { AdminService } from '@/admin/admin.service';
 import { AccountLeaseService } from '@/modules/proxy-gateway/server/account-lease.service';
 import { GoogleAPIService } from '@/modules/cloud-account/services/GoogleAPIService';
+import { nativeSpeechProbeRunner } from '@/modules/proxy-gateway/server/speech/native-speech-probe';
 import { CloudAccountRepo } from '@/modules/cloud-account/persistence/cloudHandler';
 import { DEFAULT_PROXY_CONFIG } from '@/modules/config/types';
 import { getServerConfig, setServerConfig } from '@/server/server-config';
@@ -78,14 +79,14 @@ describe('console session and real temporary store management', () => {
   it('persists supported settings and project keys while preserving existing ports and credentials', async () => {
     const auth = await login();
     expect((await fastify.inject({ method: 'PATCH', url: '/admin/console/settings', headers: auth, payload: { port: 9999 } })).statusCode).toBe(400);
-    expect((await fastify.inject({ method: 'PATCH', url: '/admin/console/settings', headers: auth, payload: { scheduling_mode: 'balance', request_timeout: 180 } })).statusCode).toBe(200);
+    expect((await fastify.inject({ method: 'PATCH', url: '/admin/console/settings', headers: auth, payload: { scheduling_mode: 'balance', request_timeout: 180, native_session_pinning: true } })).json()).toMatchObject({ native_session_pinning: true });
     const created = await fastify.inject({ method: 'POST', url: '/admin/console/projects', headers: auth, payload: { name: 'New' } });
     expect(created.statusCode).toBe(201);
     const project = created.json(); expect(project.api_key).toMatch(/^agp_/);
     const listed = await fastify.inject({ url: '/admin/console/projects', headers: auth });
     expect(listed.body).not.toContain(project.api_key); expect(listed.body).not.toContain('existing-project-key');
     const saved = ConfigManager.loadConfig().proxy;
-    expect(saved).toMatchObject({ port: 8317, compatibility_ports: [8045], api_key: 'inference-fixture', scheduling_mode: 'balance', request_timeout: 180 });
+    expect(saved).toMatchObject({ port: 8317, compatibility_ports: [8045], api_key: 'inference-fixture', scheduling_mode: 'balance', request_timeout: 180, native_session_pinning: true });
     expect(saved.projects?.find((p) => p.id === 'existing')?.api_key).toBe('existing-project-key');
     const rotated = await fastify.inject({ method: 'POST', url: `/admin/console/projects/${project.id}/rotate`, headers: auth });
     expect(rotated.json().api_key).not.toBe(project.api_key);
@@ -96,9 +97,10 @@ describe('console session and real temporary store management', () => {
     const imported = await fastify.inject({ method: 'POST', url: '/admin/console/accounts/import', headers: auth,
       payload: { email: 'access-check@example.test', refresh_token: 'private-refresh', access_token: 'private-access', expiry: new Date(Date.now() + 3600000).toISOString(), disabled: true } });
     const id = imported.json().accounts[0].id;
-    const fetchMock = vi.fn().mockImplementation(async () => new Response(JSON.stringify({ response: { candidates: [{ content: { parts: [{ text: 'OK' }] } }] } }), { status: 200 }));
+    const fetchMock = vi.fn().mockImplementation(async () => new Response(JSON.stringify({ audioTranscriptionModelIds: ['speech-1'] }), { status: 200 }));
     vi.stubGlobal('fetch', fetchMock);
     const options = vi.spyOn(GoogleAPIService, 'getFetchOptions').mockReturnValue({});
+    const speechProbe = vi.spyOn(nativeSpeechProbeRunner, 'probe').mockResolvedValue({ kind: 'ready', httpStatus: 200 });
     try {
       expect((await fastify.inject({ method: 'POST', url: `/admin/console/accounts/${id}/check-access`, headers })).statusCode).toBe(401);
       const single = await fastify.inject({ method: 'POST', url: `/admin/console/accounts/${id}/check-access`, headers: auth });
@@ -111,7 +113,7 @@ describe('console session and real temporary store management', () => {
       expect(list.json()[0]).toMatchObject({ disabled: true, access_check: { outcome: 'working', comparison: 'same' } });
       expect(list.body).not.toMatch(/private-access|private-refresh/);
       expect((await fastify.inject({ method: 'POST', url: '/admin/console/accounts/missing/check-access', headers: auth })).statusCode).toBe(404);
-    } finally { options.mockRestore(); vi.unstubAllGlobals(); }
+    } finally { speechProbe.mockRestore(); options.mockRestore(); vi.unstubAllGlobals(); }
   });
   it('validates complete import, protects known TOS records, and persists disable/enable with real reload', async () => {
     const auth = await login();

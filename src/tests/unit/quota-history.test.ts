@@ -4,6 +4,7 @@ import path from 'node:path';
 import Database from 'better-sqlite3';
 import { describe, expect, it } from 'vitest';
 import { RequestHistoryStore } from '@/observability/request-history';
+import { QuotaHistoryRepository } from '@/observability/quota-history';
 
 describe('quota-history SQLite repository & migration', () => {
   it('migrates legacy requests table cleanly without losing rows and records deduplicated quota snapshots + rollups', () => {
@@ -51,10 +52,10 @@ describe('quota-history SQLite repository & migration', () => {
 
         // Initial insert: 2 buckets
         expect(store.quotaHistory.recordQuotaSnapshot('acc-1', quotaA, now)).toBe(2);
-        // Same values 10m later -> skipped due to 30m heartbeat dedup
-        expect(store.quotaHistory.recordQuotaSnapshot('acc-1', quotaA, now + 10 * 60_000)).toBe(0);
-        // Same values 31m later -> inserted as heartbeat
-        expect(store.quotaHistory.recordQuotaSnapshot('acc-1', quotaA, now + 31 * 60_000)).toBe(2);
+        // Same values 5m later -> skipped inside the 8m heartbeat interval.
+        expect(store.quotaHistory.recordQuotaSnapshot('acc-1', quotaA, now + 5 * 60_000)).toBe(0);
+        // Minimum scheduled jittered observation (11m later) is recorded before freshness can lapse.
+        expect(store.quotaHistory.recordQuotaSnapshot('acc-1', quotaA, now + 11 * 60_000)).toBe(2);
         // Drop immediately recorded even after 1m
         const quotaDrop = {
           ...quotaA,
@@ -66,7 +67,7 @@ describe('quota-history SQLite repository & migration', () => {
             ],
           }],
         };
-        expect(store.quotaHistory.recordQuotaSnapshot('acc-1', quotaDrop, now + 32 * 60_000)).toBe(2);
+        expect(store.quotaHistory.recordQuotaSnapshot('acc-1', quotaDrop, now + 21 * 60_000)).toBe(2);
 
         // seedAccountSnapshotIfMissing does not duplicate newer snapshot
         store.quotaHistory.seedAccountSnapshotIfMissing('acc-1', quotaA);
@@ -111,6 +112,47 @@ describe('quota-history SQLite repository & migration', () => {
       }
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('classifies shared Gemini buckets and repairs legacy rows without moving dedicated Argon', () => {
+    const now = Date.parse('2026-11-24T02:05:00Z');
+    const db = new Database(':memory:');
+    try {
+      db.exec('CREATE TABLE requests (time TEXT)');
+      const history = new QuotaHistoryRepository(db, () => now);
+      history.initSchema();
+      const quota = {
+        models: {},
+        quota_groups: [
+          {
+            display_name: 'Gemini Models',
+            description: 'Models within this group: Gemini 4 Neon, Gemini 4 Argon',
+            buckets: [
+              { bucket_id: 'gemini-weekly', window: 'weekly', remaining_fraction: 0.97, reset_time: '' },
+              { bucket_id: 'gemini-5h', window: '5h', remaining_fraction: 0.9, reset_time: '' },
+            ],
+          },
+          {
+            display_name: 'Gemini 4 Argon',
+            buckets: [
+              { bucket_id: 'gemini-argon-wtu-weekly', window: 'weekly', remaining_fraction: 0.6, reset_time: '' },
+            ],
+          },
+        ],
+      };
+      expect(history.recordQuotaSnapshot('account', quota, now)).toBe(3);
+      const gemini = history.getQuotaSnapshots({ pool: 'gemini' });
+      expect(gemini.map((s) => [s.bucket_id, s.remaining_fraction])).toEqual([
+        ['gemini-weekly', 0.97], ['gemini-5h', 0.9],
+      ]);
+      db.exec("UPDATE quota_snapshots SET pool = 'argon' WHERE pool = 'gemini'");
+      history.initSchema();
+      expect(history.getQuotaSnapshots({ pool: 'gemini' })).toEqual(gemini);
+      expect(history.getQuotaSnapshots({ pool: 'argon' }).map((s) => s.bucket_id))
+        .toEqual(['gemini-argon-wtu-weekly']);
+    } finally {
+      db.close();
     }
   });
 });

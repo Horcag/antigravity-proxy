@@ -2,10 +2,8 @@ import { z } from 'zod';
 import { ConfigManager } from '@/modules/config/ipc/manager';
 import { AuthServer } from '@/modules/cloud-account/ipc/authServer';
 import { EnvHttpProxyAgent, ProxyAgent } from 'undici';
-import {
-  buildUserAgent,
-  resolveEffectiveUpstreamVersion,
-} from '@/modules/proxy-gateway/server/request-user-agent';
+import { buildUserAgent, resolveEffectiveUpstreamVersion } from '@/modules/proxy-gateway/server/request-user-agent';
+import { fetchWithGoTransport } from '@/modules/proxy-gateway/server/go-upstream-transport';
 import { isEmpty, isNumber, isString } from 'lodash-es';
 import { v4 } from 'uuid';
 import { logger } from '@/shared/logging/logger';
@@ -18,6 +16,7 @@ import {
   isAICreditsAuthenticationError,
 } from './ai-credits-authentication-error';
 import { isStrictAuthenticationFailure } from './strict-authentication-classifier';
+import type { CloudQuotaModelInfo } from '../types';
 
 // --- Constants & Config ---
 const URLS = {
@@ -32,15 +31,15 @@ const URLS = {
 };
 
 const QUOTA_API_ENDPOINTS = [
-  'https://daily-cloudcode-pa.sandbox.googleapis.com/v1internal:fetchAvailableModels',
   'https://daily-cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels',
   'https://cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels',
+  'https://daily-cloudcode-pa.sandbox.googleapis.com/v1internal:fetchAvailableModels',
 ] as const;
 
 const QUOTA_SUMMARY_ENDPOINTS = [
-  'https://daily-cloudcode-pa.sandbox.googleapis.com/v1internal:retrieveUserQuotaSummary',
   'https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary',
   'https://cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary',
+  'https://daily-cloudcode-pa.sandbox.googleapis.com/v1internal:retrieveUserQuotaSummary',
 ] as const;
 
 // Request timeout in milliseconds (30 seconds)
@@ -176,18 +175,7 @@ export interface QuotaData {
   quota_groups?: QuotaGroup[];
 }
 
-export interface ModelQuotaInfo {
-  percentage: number;
-  resetTime: string;
-  display_name?: string;
-  supports_images?: boolean;
-  supports_thinking?: boolean;
-  thinking_budget?: number;
-  recommended?: boolean;
-  max_tokens?: number;
-  max_output_tokens?: number;
-  supported_mime_types?: Record<string, boolean>;
-}
+export type ModelQuotaInfo = CloudQuotaModelInfo;
 
 export interface QuotaBucket {
   bucket_id: string;
@@ -278,6 +266,7 @@ interface QuotaSummaryResponse {
 interface ProjectContext {
   projectId?: string;
   subscriptionTier?: string;
+  aiCredits?: { credits: number; expiryDate: string };
 }
 
 function sleep(ms: number): Promise<void> {
@@ -339,6 +328,7 @@ function toModelQuotaInfo(modelName: string, info: ModelInfoRaw): ModelQuotaInfo
   const fraction = info.quotaInfo.remainingFraction ?? 0;
   return {
     percentage: Math.floor(fraction * 100),
+    remaining_fraction: fraction,
     resetTime: info.quotaInfo.resetTime || '',
     display_name: info.displayName,
     supports_images: info.supportsImages,
@@ -567,12 +557,9 @@ export class GoogleAPIService {
       logger.info('[GoogleAPIService] OAuth request options: operation=token_exchange');
 
       const request = createDisposableRequestSignal(REQUEST_TIMEOUT_MS);
-      const response = await fetch(URLS.TOKEN, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-        body: params,
-        signal: request.signal,
-        ...fetchOpts,
+      const response = await fetchWithGoTransport(URLS.TOKEN, {
+        method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: params, signal: request.signal, proxyUrl, ...fetchOpts,
       })
         .catch((error: unknown) => {
           logger.error('[GoogleAPIService] OAuth request failed: operation=token_exchange');
@@ -633,12 +620,12 @@ export class GoogleAPIService {
 
       logger.info('[GoogleAPIService] OAuth request: operation=token_refresh');
       const request = createDisposableRequestSignal(REQUEST_TIMEOUT_MS, options?.signal);
-      const response = await fetch(URLS.TOKEN, {
+      const response = await fetchWithGoTransport(URLS.TOKEN, {
         method: 'POST',
         headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
         body: params,
-        // Keep the caller deadline attached while reading the OAuth response body.
         signal: options?.signal ?? request.signal,
+        proxyUrl,
         ...this.getFetchOptions(proxyUrl),
       })
         .catch((error: unknown) => {
@@ -681,9 +668,10 @@ export class GoogleAPIService {
    */
   static async getUserInfo(accessToken: string, proxyUrl?: string): Promise<UserInfo> {
     const request = createDisposableRequestSignal(REQUEST_TIMEOUT_MS);
-    const response = await fetch(URLS.USER_INFO, {
+    const response = await fetchWithGoTransport(URLS.USER_INFO, {
       headers: { Authorization: `Bearer ${accessToken}` },
       signal: request.signal,
+      proxyUrl,
       ...this.getFetchOptions(proxyUrl),
     })
       .catch((error: unknown) => {
@@ -718,24 +706,28 @@ export class GoogleAPIService {
   public static async fetchProjectContext(
     accessToken: string,
     proxyUrl?: string,
+    accountId?: string,
   ): Promise<ProjectContext> {
-    const body = {
-      metadata: { ideType: 'ANTIGRAVITY' },
-    };
+    const discoveryVersion = resolveEffectiveUpstreamVersion();
+    const body = { metadata: { ideType: 'ANTIGRAVITY', ide_type: 'ANTIGRAVITY', ide_version: discoveryVersion, ide_name: 'antigravity' } };
+    const transportKey = accountId ? `account:${accountId}` : undefined;
 
     let projectId: string | undefined;
     let subscriptionTier: string | undefined;
+    let aiCredits: { credits: number; expiryDate: string } | undefined;
     let lastError: Error | undefined;
-    const endpoints = [URLS.LOAD_PROJECT, URLS.SANDBOX_LOAD_PROJECT] as const;
+    const endpoints = [URLS.DAILY_LOAD_PROJECT, URLS.LOAD_PROJECT] as const;
 
     for (const endpoint of endpoints) {
       try {
         const request = createDisposableRequestSignal(REQUEST_TIMEOUT_MS);
-        const response = await fetch(endpoint, {
+        const response = await fetchWithGoTransport(endpoint, {
           method: 'POST',
           headers: buildInternalApiHeaders(accessToken),
           body: JSON.stringify(body),
           signal: request.signal,
+          transportKey,
+          proxyUrl,
           ...this.getFetchOptions(proxyUrl),
         }).finally(() => request.dispose());
 
@@ -745,6 +737,7 @@ export class GoogleAPIService {
             projectId = data.cloudaicompanionProject;
           }
           subscriptionTier = resolveSubscriptionTier(data);
+          aiCredits = extractAiCreditsFromProjectContext(data) ?? undefined;
           break;
         } else {
           lastError = toSafeHttpError(response.status);
@@ -755,39 +748,27 @@ export class GoogleAPIService {
               throw new Error('TOS_VIOLATION');
             }
           }
-          if (endpoint === URLS.LOAD_PROJECT && response.status === 429) {
-            logger.warn(
-              '[GoogleAPIService] Prod loadCodeAssist returned 429, falling back to sandbox endpoint',
-            );
+          if (endpoint === URLS.DAILY_LOAD_PROJECT && response.status === 429) {
+            logger.warn('[GoogleAPIService] Daily loadCodeAssist returned 429, falling back to prod endpoint');
             continue;
           }
         }
       } catch (error) {
         if (error instanceof Error && error.message === 'TOS_VIOLATION') throw error;
         lastError = toSafeRequestError(error);
-        logger.warn(
-          `[GoogleAPIService] Project context request failed at endpoint #${endpoints.indexOf(endpoint) + 1}: ${lastError.message}`,
-        );
+        logger.warn(`[GoogleAPIService] Project context request failed at endpoint #${endpoints.indexOf(endpoint) + 1}: ${lastError.message}`);
         await sleep(500);
       }
 
-      if (projectId || subscriptionTier) {
-        break;
-      }
-
-      if (endpoint !== URLS.LOAD_PROJECT || lastError?.message !== 'HTTP 429') {
-        break;
-      }
+      if (projectId || subscriptionTier) break;
+      if (endpoint !== URLS.DAILY_LOAD_PROJECT || lastError?.message !== 'HTTP 429') break;
     }
 
     if (!projectId && !subscriptionTier) {
       throw lastError || new Error('Failed to fetch project context after multiple attempts.');
     }
 
-    return {
-      projectId,
-      subscriptionTier,
-    };
+    return { projectId, subscriptionTier, ...(aiCredits ? { aiCredits } : {}) };
   }
 
   public static async fetchProjectId(
@@ -802,22 +783,19 @@ export class GoogleAPIService {
     accessToken: string,
     proxyUrl?: string,
     parentSignal?: AbortSignal,
+    accountId?: string,
   ): Promise<{ credits: number; expiryDate: string } | null> {
     try {
       const fetchOptions = this.getFetchOptions(proxyUrl);
       const discoveryVersion = resolveEffectiveUpstreamVersion();
       const request = createDisposableRequestSignal(REQUEST_TIMEOUT_MS, parentSignal);
-      const fallbackResponse = await fetch(URLS.DAILY_LOAD_PROJECT, {
+      const fallbackResponse = await fetchWithGoTransport(URLS.DAILY_LOAD_PROJECT, {
         method: 'POST',
         headers: buildInternalApiHeaders(accessToken),
-        body: JSON.stringify({
-          metadata: {
-            ide_type: 'ANTIGRAVITY',
-            ide_version: discoveryVersion,
-            ide_name: 'antigravity',
-          },
-        }),
+        body: JSON.stringify({ metadata: { ide_type: 'ANTIGRAVITY', ide_version: discoveryVersion, ide_name: 'antigravity' } }),
         signal: request.signal,
+        transportKey: accountId ? `account:${accountId}` : undefined,
+        proxyUrl,
         ...fetchOptions,
       }).finally(() => request.dispose());
 
@@ -867,16 +845,14 @@ export class GoogleAPIService {
   /**
    * Core logic: Fetches detailed model quota information.
    */
-  static async fetchQuota(accessToken: string, proxyUrl?: string): Promise<QuotaData> {
+  static async fetchQuota(accessToken: string, proxyUrl?: string, accountId?: string): Promise<QuotaData> {
+    const transportKey = accountId ? `account:${accountId}` : undefined;
     let projectContext: ProjectContext = {};
     try {
-      projectContext = await this.fetchProjectContext(accessToken, proxyUrl);
+      projectContext = await this.fetchProjectContext(accessToken, proxyUrl, accountId);
     } catch (error) {
       if (error instanceof Error && error.message === 'TOS_VIOLATION') throw error;
-      logger.warn(
-        '[GoogleAPIService] Project context unavailable; continuing quota lookup without project',
-        toSafeRequestError(error).message,
-      );
+      logger.warn('[GoogleAPIService] Project context unavailable; continuing quota lookup without project', toSafeRequestError(error).message);
     }
 
     const { projectId, subscriptionTier } = projectContext;
@@ -894,11 +870,13 @@ export class GoogleAPIService {
       while (true) {
         try {
           const request = createDisposableRequestSignal(REQUEST_TIMEOUT_MS);
-          const response = await fetch(endpoint, {
+          const response = await fetchWithGoTransport(endpoint, {
             method: 'POST',
             headers: buildInternalApiHeaders(accessToken),
             body: JSON.stringify(currentPayload),
             signal: request.signal,
+            transportKey,
+            proxyUrl,
             ...fetchOptions,
           }).finally(() => request.dispose());
 
@@ -938,17 +916,10 @@ export class GoogleAPIService {
           const data = (await response.json()) as FetchModelsResponse;
           const result = this.toQuotaData(data, subscriptionTier);
           const enrichmentController = new AbortController();
-          const quotaGroupsPromise = this.fetchQuotaSummary(
-            accessToken,
-            projectId,
-            fetchOptions,
-            enrichmentController.signal,
-          );
-          const aiCreditsPromise = this.fetchAICredits(
-            accessToken,
-            proxyUrl,
-            enrichmentController.signal,
-          );
+          const quotaGroupsPromise = this.fetchQuotaSummary(accessToken, projectId, fetchOptions, enrichmentController.signal, proxyUrl, accountId);
+          const aiCreditsPromise = projectContext.aiCredits !== undefined
+            ? Promise.resolve(projectContext.aiCredits)
+            : this.fetchAICredits(accessToken, proxyUrl, enrichmentController.signal, accountId);
           let quotaGroups: QuotaGroup[] | undefined;
           let aiCredits: { credits: number; expiryDate: string } | null;
           try {
@@ -1005,8 +976,11 @@ export class GoogleAPIService {
     projectId: string | undefined,
     fetchOptions: ReturnType<typeof GoogleAPIService.getFetchOptions>,
     parentSignal?: AbortSignal,
+    proxyUrl?: string,
+    accountId?: string,
   ): Promise<QuotaGroup[] | undefined> {
     const payload: Record<string, unknown> = projectId ? { project: projectId } : {};
+    const transportKey = accountId ? `account:${accountId}` : undefined;
 
     for (let endpointIndex = 0; endpointIndex < QUOTA_SUMMARY_ENDPOINTS.length; endpointIndex++) {
       if (parentSignal?.aborted) {
@@ -1019,11 +993,13 @@ export class GoogleAPIService {
       while (true) {
         try {
           const request = createDisposableRequestSignal(REQUEST_TIMEOUT_MS, parentSignal);
-          const response = await fetch(endpoint, {
+          const response = await fetchWithGoTransport(endpoint, {
             method: 'POST',
             headers: buildInternalApiHeaders(accessToken),
             body: JSON.stringify(currentPayload),
             signal: request.signal,
+            transportKey,
+            proxyUrl,
             ...fetchOptions,
           }).finally(() => request.dispose());
 
@@ -1032,20 +1008,18 @@ export class GoogleAPIService {
           }
 
           if (!response.ok) {
-            logger.warn(
-              `[GoogleAPIService] Quota summary API endpoint #${endpointIndex + 1} returned ${response.status}`,
-            );
-            if (response.status === 403 && 'project' in currentPayload && !retriedWithoutProject) {
-              logger.warn(
-                '[GoogleAPIService] Quota summary returned 403 with project ID, retrying without project ID',
-              );
-              currentPayload = {};
-              retriedWithoutProject = true;
-              continue;
+            logger.warn(`[GoogleAPIService] Quota summary API endpoint #${endpointIndex + 1} returned ${response.status}`);
+            if (response.status === 403) {
+              const errText = typeof response.text === 'function' ? await response.text().catch(() => '') : '';
+              if (/VALIDATION_REQUIRED|TOS_VIOLATION/i.test(errText)) return undefined;
+              if ('project' in currentPayload && !retriedWithoutProject) {
+                logger.warn('[GoogleAPIService] Quota summary returned 403 with project ID, retrying without project ID');
+                currentPayload = {};
+                retriedWithoutProject = true;
+                continue;
+              }
             }
-            if (response.status >= 400 && response.status < 500 && response.status !== 429) {
-              return undefined;
-            }
+            if (response.status >= 400 && response.status < 500 && response.status !== 429) return undefined;
             break;
           }
 

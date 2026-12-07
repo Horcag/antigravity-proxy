@@ -35,7 +35,7 @@ describe('native speech API boundaries', () => {
   let server: FastifyInstance;
   const headers = { authorization: 'Bearer speech-client' };
   beforeAll(async () => {
-    setServerConfig({ ...DEFAULT_PROXY_CONFIG, api_key: 'speech-client' });
+    setServerConfig({ ...DEFAULT_PROXY_CONFIG, api_key: 'speech-client', http_api_enabled: true });
     app = await NestFactory.create<NestFastifyApplication>(TestSpeechModule, new FastifyAdapter(), { logger: false });
     await app.init();
     server = app.getHttpAdapter().getInstance() as unknown as FastifyInstance;

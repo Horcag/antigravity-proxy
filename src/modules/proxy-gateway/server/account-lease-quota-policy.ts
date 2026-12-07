@@ -3,6 +3,25 @@ import type { CloudQuotaData } from '@/modules/cloud-account/types';
 import type { AccountLeaseTokenData } from './account-lease-token-types';
 import type { PoolAccountQuotaProjection, PoolModelQuotaEntry, PoolQuotaProjectionSnapshot } from './cloudcode-quota-projection';
 
+export const QUOTA_REFRESH_INTERVAL_MS = 10 * 60 * 1000;
+
+export function getModelQuotaBlockDeadline(
+  token: AccountLeaseTokenData,
+  model: string | undefined,
+  block: { reason?: string; unavailableUntil: number } | undefined,
+  now: number,
+): number {
+  if (!block) return 0;
+  if (!model || block.reason !== 'quota_exhausted' ||
+    (token.last_successful_quota_refresh_at ?? 0) < now - 2 * QUOTA_REFRESH_INTERVAL_MS) {
+    return block.unavailableUntil;
+  }
+  const quota = token.quota?.models[model];
+  if (quota?.remaining_fraction !== 0) return block.unavailableUntil;
+  const reset = Date.parse(quota.resetTime);
+  return Number.isFinite(reset) ? Math.max(block.unavailableUntil, reset) : block.unavailableUntil;
+}
+
 const THIRD_PARTY_QUOTA_GROUP_PATTERN = /claude|gpt|3p/i;
 const ARGON_QUOTA_GROUP_PATTERN = /argon/i;
 const GEMINI_QUOTA_GROUP_PATTERN = /gemini/i;
@@ -153,10 +172,11 @@ export function buildAccountLeaseQuotaSnapshot(
 
 export function buildPoolQuotaProjectionSnapshot(params: {
   tokens: Map<string, AccountLeaseTokenData>;
-  availabilityEntries: Array<{ accountId: string; modelId: string; unavailableUntil: number }>;
-  lockouts: Array<{ accountId: string; modelId?: string; unavailableUntil: number }>;
+  availabilityEntries: Array<{ accountId: string; modelId: string; reason?: string; unavailableUntil: number }>;
+  lockouts: Array<{ accountId: string; modelId?: string; reason?: string; unavailableUntil: number }>;
   accountCooldownIds: Iterable<string>;
-}): PoolQuotaProjectionSnapshot {
+}, now: number): PoolQuotaProjectionSnapshot {
+  const refreshedSince = now - 2 * QUOTA_REFRESH_INTERVAL_MS;
   const availabilityByAccountModel = new Map(
     params.availabilityEntries.map((entry) => [`${entry.accountId}:${entry.modelId.toLowerCase()}`, entry] as const),
   );
@@ -172,7 +192,9 @@ export function buildPoolQuotaProjectionSnapshot(params: {
 
   const accounts: PoolAccountQuotaProjection[] = [];
   for (const [accountId, tokenData] of params.tokens.entries()) {
-    if (tokenData.status === 'expired' || accountCooldowns.has(accountId) || accountLockouts.has(accountId)) {
+    if (tokenData.status === 'expired' || tokenData.quota?.is_forbidden ||
+        (tokenData.last_successful_quota_refresh_at ?? 0) < refreshedSince ||
+        accountCooldowns.has(accountId) || accountLockouts.has(accountId)) {
       continue;
     }
 
@@ -181,13 +203,15 @@ export function buildPoolQuotaProjectionSnapshot(params: {
       const normalized = normalizeModelId(rawModelId);
       if (!normalized) continue;
       const lower = normalized.toLowerCase();
-      const block =
-        modelLockouts.get(`${accountId}:${lower}`) ??
-        availabilityByAccountModel.get(`${accountId}:${lower}`);
-      if (block) {
+      const key = `${accountId}:${lower}` as const;
+      const blockedUntil = Math.max(
+        getModelQuotaBlockDeadline(tokenData, normalized, modelLockouts.get(key), now),
+        getModelQuotaBlockDeadline(tokenData, normalized, availabilityByAccountModel.get(key), now),
+      );
+      if (blockedUntil > now) {
         models[lower] = {
           remainingFraction: 0,
-          resetTime: new Date(block.unavailableUntil).toISOString(),
+          resetTime: new Date(blockedUntil).toISOString(),
         };
         continue;
       }
@@ -196,6 +220,16 @@ export function buildPoolQuotaProjectionSnapshot(params: {
         remainingFraction: Math.max(0, Math.min(1, pct / 100)),
         ...(resetTime ? { resetTime } : {}),
       };
+    }
+
+    for (const [alias, target] of Object.entries(tokenData.model_forwarding_rules)) {
+      const aliasId = normalizeModelId(alias)?.toLowerCase();
+      const targetId = normalizeModelId(target)?.toLowerCase();
+      if (!aliasId || !targetId || models[aliasId] || !models[targetId]) continue;
+      const block = modelLockouts.get(`${accountId}:${aliasId}`) ?? availabilityByAccountModel.get(`${accountId}:${aliasId}`);
+      models[aliasId] = block
+        ? { remainingFraction: 0, resetTime: new Date(getModelQuotaBlockDeadline(tokenData, aliasId, block, now)).toISOString() }
+        : models[targetId];
     }
 
     accounts.push({

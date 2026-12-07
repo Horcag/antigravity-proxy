@@ -1,4 +1,5 @@
 import { isPerformanceFailure } from './proxy-attempt-performance';
+import { nullableCount } from '../../../observability/metadata';
 import { observeUpstreamStreamFailure } from '../../../observability/request-context';
 import { createHash } from 'node:crypto';
 import { BadRequestException, HttpException, HttpStatus, Injectable, Logger, Inject } from '@nestjs/common';
@@ -42,6 +43,7 @@ import {
   GeminiRequest,
   AnthropicChatResponse,
   OpenAIChatResponse,
+  OpenAIUsage,
   AnthropicContent,
 } from './interfaces/request-interfaces';
 import { getServerConfig } from '../../../server/server-config';
@@ -62,7 +64,7 @@ import {
 import { preflightNativeGeminiRequest } from './native-gemini-request';
 import { extractCanonicalUserTurnText } from './cloudcode-failover-gateway';
 import { getUpstreamDiagnosticContext, logUpstreamTerminalDiagnostic } from './cloudcode-diagnostics';
-import { UPSTREAM_STREAM_STATUS_CODES, resolveUpstreamStreamFailureReason } from './upstream-stream-status';
+import { UPSTREAM_STREAM_STATUS_CODES, createUpstreamStreamRequestError } from './upstream-stream-status';
 
 interface StreamIdleTimer {
   reset: () => void;
@@ -90,12 +92,6 @@ interface OpenAIStreamOptions {
   variant: OpenAIStreamVariant;
   includeUsage: boolean;
   idPrefix?: 'chatcmpl' | 'cmpl';
-}
-
-interface OpenAIStreamUsage {
-  prompt_tokens: number;
-  completion_tokens: number;
-  total_tokens: number;
 }
 
 @Injectable()
@@ -1514,11 +1510,7 @@ export class ProxyService {
       const status =
         this.normalizeUpstreamStreamStatus(errorRecord.code) ??
         this.normalizeUpstreamStreamStatus(errorRecord.status);
-      return new UpstreamRequestError({
-        status,
-        headers: { retryAfter: this.extractUpstreamStreamRetryAfter(errorRecord, record) },
-        reason: resolveUpstreamStreamFailureReason(status, record),
-      });
+      return createUpstreamStreamRequestError(status, this.extractUpstreamStreamRetryAfter(errorRecord, record), record);
     }
 
     return new UpstreamRequestError({
@@ -1966,14 +1958,8 @@ export class ProxyService {
     };
   }
 
-  /**
-   * Maps upstream Gemini usage metadata onto the OpenAI usage shape, and only that.
-   * Both the prompt and the candidates counters have to be real numbers before any
-   * usage can be reported: empty or partial metadata returns null so no caller can put
-   * an invented 0/0/0 on the wire. `thoughtsTokenCount` stays optional because upstreams
-   * omit it for non-thinking models, where it is genuinely zero rather than unknown.
-   */
-  private mapGeminiUsageMetadata(usage: unknown): OpenAIStreamUsage | null {
+  /** Omit usage when the upstream did not measure both prompt and candidate tokens. */
+  private mapGeminiUsageMetadata(usage: unknown): OpenAIUsage | null {
     const record = this.toUnknownRecord(usage);
     if (!record) {
       return null;
@@ -1987,12 +1973,14 @@ export class ProxyService {
 
     const thoughtsTokens = isNumber(record.thoughtsTokenCount) ? record.thoughtsTokenCount : 0;
     const completionTokens = candidatesTokens + thoughtsTokens;
+    const cached = nullableCount(record.cachedContentTokenCount);
     const totalTokens = isNumber(record.totalTokenCount)
       ? record.totalTokenCount
       : promptTokens + completionTokens;
 
     return {
       prompt_tokens: promptTokens,
+      ...(cached === null ? {} : { prompt_tokens_details: { cached_tokens: cached } }),
       completion_tokens: completionTokens,
       total_tokens: totalTokens,
       ...(thoughtsTokens > 0
@@ -2419,7 +2407,7 @@ export class ProxyService {
     identity: { streamId: string; created: number; model: string },
     streamOptions: OpenAIStreamOptions,
     choices: Array<Record<string, unknown>>,
-    usage?: OpenAIStreamUsage,
+    usage?: OpenAIUsage,
   ): Record<string, unknown> {
     const payload: Record<string, unknown> = {
       id: identity.streamId,
@@ -2476,7 +2464,8 @@ export class ProxyService {
       let terminated = false;
       let hasEmittedTerminalFinish = false;
       let emittedToolCall = false;
-      let lastUsage: OpenAIStreamUsage | null = null;
+      let lastUsage: OpenAIUsage | null = null;
+      let cachedTokens: number | null = null;
       const toolCallIndices = new Map<string, number>();
       const toolCallIdIntegrity = new ToolCallIdIntegrityTracker();
       let groundingMetadata: GroundingMetadata | undefined;
@@ -2620,8 +2609,10 @@ export class ProxyService {
           // Partial metadata leaves the previously reported usage untouched rather than
           // downgrading it to zeros.
           const mappedUsage = this.mapGeminiUsageMetadata(json?.usageMetadata);
-          if (mappedUsage) {
-            lastUsage = mappedUsage;
+          cachedTokens = nullableCount(json?.usageMetadata?.cachedContentTokenCount) ?? cachedTokens;
+          if (mappedUsage) lastUsage = mappedUsage;
+          if (lastUsage && cachedTokens !== null) {
+            lastUsage.prompt_tokens_details = { cached_tokens: cachedTokens };
           }
 
           // Gemini may deliver accounting metadata after its terminal candidate. That
@@ -3510,7 +3501,7 @@ export class ProxyService {
     };
   }
 
-  private toOpenAIUsageFromClaudeUsage(usage: ClaudeResponse['usage']): OpenAIStreamUsage | null {
+  private toOpenAIUsageFromClaudeUsage(usage: ClaudeResponse['usage']): OpenAIUsage | null {
     if (!usage || !isNumber(usage.input_tokens) || !isNumber(usage.output_tokens)) {
       return null;
     }

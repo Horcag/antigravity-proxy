@@ -12,6 +12,7 @@ const MESSAGE_LIMIT = 64 * 1024;
 const DECODED_LIMIT = 16 * 1024 * 1024;
 
 export interface HttpSseUsageTap {
+  firstTextMs(): number | null;
   readonly isSse: () => boolean;
   readonly statusCode: () => number | undefined;
   finalize(success: boolean): void;
@@ -39,7 +40,7 @@ function isSseContentType(value: unknown): boolean {
 }
 
 /** Non-invasive read-only SSE tap on reply.raw for hijacked HTTP streaming endpoints. */
-export function attachHttpSseUsageTap(reply: FastifyReply, context: RequestObservation): HttpSseUsageTap {
+export function attachHttpSseUsageTap(reply: FastifyReply, context: RequestObservation, started: number): HttpSseUsageTap {
   const raw = reply.raw as http.ServerResponse;
   const decoder = new StringDecoder('utf8');
   let sseDetected = false;
@@ -49,6 +50,8 @@ export function attachHttpSseUsageTap(reply: FastifyReply, context: RequestObser
   let skipping = false;
   let decodedBytes = 0;
   let usage: ResponseUsage = {};
+  let firstTextMs: number | null = null;
+  let firstTextIndeterminate = false;
 
   const discard = () => {
     disabled = true;
@@ -65,6 +68,11 @@ export function attachHttpSseUsageTap(reply: FastifyReply, context: RequestObser
         return;
       }
       for (const frame of frames) {
+        if (firstTextMs === null && !firstTextIndeterminate && Array.isArray(frame?.choices) &&
+            frame.choices.some((choice: { delta?: { content?: unknown } } | null) =>
+              typeof choice?.delta?.content === 'string' && choice.delta.content.length > 0)) {
+          firstTextMs = performance.now() - started;
+        }
         mergeStreamResponseUsage(usage, extractResponseUsage(frame));
       }
     } catch {
@@ -100,6 +108,7 @@ export function attachHttpSseUsageTap(reply: FastifyReply, context: RequestObser
     while ((boundary = /\r?\n\r?\n/.exec(pending))) {
       const event = pending.slice(0, boundary.index);
       pending = pending.slice(boundary.index + boundary[0].length);
+      if (Buffer.byteLength(event) > MESSAGE_LIMIT) firstTextIndeterminate = true;
       if (!skipping && Buffer.byteLength(event) <= MESSAGE_LIMIT) {
         const data = event
           .split(/\r?\n/)
@@ -111,6 +120,7 @@ export function attachHttpSseUsageTap(reply: FastifyReply, context: RequestObser
       skipping = false;
     }
     if (Buffer.byteLength(pending) > MESSAGE_LIMIT) {
+      firstTextIndeterminate = true;
       pending = pending.slice(-3);
       skipping = true;
     }
@@ -141,6 +151,7 @@ export function attachHttpSseUsageTap(reply: FastifyReply, context: RequestObser
   }) as typeof raw.end;
 
   return {
+    firstTextMs: () => firstTextMs,
     isSse: () => sseDetected,
     statusCode: () => capturedStatus,
     finalize(success: boolean) {

@@ -2,7 +2,6 @@ import { useMemo, useState } from 'react';
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import { Input } from '@/components/ui/Input';
 import { ToggleSwitch } from '@/components/ui/ToggleSwitch';
-import { consoleApi } from './api';
 import { QuotaComparisonPanel } from './QuotaComparisonPanel';
 import { QuotaPricingEditor } from './QuotaPricingEditor';
 import { QuotaTimelineChart } from './QuotaTimelineChart';
@@ -21,7 +20,8 @@ import {
 } from './quotaChartModel';
 import { formatSamaraDateTime, localDateValue, samaraDayBoundary } from './time';
 import type { Account, Project } from './types';
-import { Button, Card, DataTable, ErrorMessage, PageHeader, useMutation, useResource } from './shared';
+import { Button, Card, DataTable, ErrorMessage, PageHeader, useResource } from './shared';
+import { QUOTA_POLL_MS, useQuotaRefresh } from './useQuotaRefresh';
 import styles from './QuotaAnalytics.module.scss';
 
 type BreakdownTab = 'integrations' | 'sessions' | 'models' | 'accounts' | 'resets';
@@ -36,7 +36,6 @@ const presetLabels: Array<[QuotaPreset, string]> = [
 const poolLabels: Array<[QuotaPoolFilter, string]> = [
   ['all', 'Все пулы'],
   ['gemini', 'Gemini'],
-  ['argon', 'Argon'],
   ['third_party', 'Claude / GPT'],
 ];
 
@@ -55,7 +54,8 @@ const paceLabelMap = {
 function buildAnalyticsQuery(params: URLSearchParams): string {
   const q = new URLSearchParams();
   q.set('preset', params.get('preset') ?? '7d');
-  q.set('pool', params.get('pool') ?? 'all');
+  const rawPool = params.get('pool') ?? 'all';
+  q.set('pool', rawPool === 'argon' ? 'all' : rawPool);
   q.set('window', params.get('window') ?? 'weekly');
   for (const key of ['from', 'toExclusive', 'accountId', 'projectId', 'model', 'tier', 'splitAt', 'idleGapMinutes', 'minDeltaPp']) {
     const val = params.get(key);
@@ -74,14 +74,20 @@ export function QuotaAnalytics() {
 
   const proMode = params.get('pro') === '1';
   const preset = (params.get('preset') ?? '7d') as QuotaPreset;
-  const pool = (params.get('pool') ?? 'all') as QuotaPoolFilter;
+  const rawPool = params.get('pool') ?? 'all';
+  const pool = (rawPool === 'argon' ? 'all' : rawPool) as QuotaPoolFilter;
   const win = (params.get('window') ?? 'weekly') as QuotaWindowKind;
   const queryString = useMemo(() => buildAnalyticsQuery(params), [params]);
 
-  const resource = useResource<QuotaAnalyticsResponse>(`/quota-analytics?${queryString}`);
+  const resource = useResource<QuotaAnalyticsResponse>(
+    `/quota-analytics?${queryString}`,
+    params.has('toExclusive') ? undefined : QUOTA_POLL_MS,
+  );
   const accounts = useResource<Account[]>('/accounts');
   const projects = useResource<Project[]>('/projects');
-  const refreshQuotaMutation = useMutation(resource.refresh);
+  const quotaRefresh = useQuotaRefresh(async () => {
+    await Promise.all([resource.refresh(), accounts.refresh()]);
+  });
 
   function setParam(key: string, value: string) {
     const next = new URLSearchParams(params);
@@ -145,13 +151,14 @@ export function QuotaAnalytics() {
         />
         <Button
           variant="secondary"
-          loading={refreshQuotaMutation.busy}
-          onClick={() => void refreshQuotaMutation.run(() => consoleApi('/accounts/refresh-quota', 'POST'))}
+          loading={quotaRefresh.busy}
+          onClick={() => void quotaRefresh.run()}
         >
           Обновить квоты
         </Button>
       </PageHeader>
-      <ErrorMessage error={refreshQuotaMutation.error} />
+      <ErrorMessage error={quotaRefresh.error} />
+      <p role="status">{quotaRefresh.status}</p>
 
       <Card>
         <div className={styles.controlsBar}>
@@ -279,7 +286,9 @@ export function QuotaAnalytics() {
 
         <Card>
           <div className={styles.provenanceRow}>
-            <span>Остаток пула ({win === '5h' ? '5ч' : 'Неделя'})</span>
+            <span>
+              Остаток пула ({poolLabels.find(([id]) => id === pool)?.[1] ?? 'Все пулы'} · {win === '5h' ? '5ч' : 'Неделя'})
+            </span>
             <span className={`${styles.tag} ${paceInfo.cls}`}>{paceInfo.text}</span>
           </div>
           <div className="agp-metric">{activePoolPct !== null && activePoolPct !== undefined ? `${activePoolPct}%` : 'Неизвестно'}</div>
@@ -294,7 +303,16 @@ export function QuotaAnalytics() {
           <div className={styles.kpiSub}>
             <span>
               5ч: {s?.pool_5h_pct == null ? '—' : `${s.pool_5h_pct}%`} · Нед: {s?.pool_weekly_pct == null ? '—' : `${s.pool_weekly_pct}%`}
-              {s?.nearest_reset_time && ` · Ближайший сброс: ${formatCountdownUntil(s.nearest_reset_time)}`}
+              {s?.nearest_reset_time && (
+                <>
+                  {' · '}
+                  <span
+                    title={`Ближайший сброс${s.nearest_reset_account_label ? ` (${s.nearest_reset_account_label})` : ''}: ${formatSamaraDateTime(s.nearest_reset_time)}`}
+                  >
+                    Ближайший сброс: {formatCountdownUntil(s.nearest_reset_time)}
+                  </span>
+                </>
+              )}
             </span>
             <span>
               {s?.pace_delta_pct !== null && s?.pace_delta_pct !== undefined
@@ -356,8 +374,8 @@ export function QuotaAnalytics() {
             onDirectionChange={setDirection}
             showAccountsOverlay={proMode && showAccountsOverlay}
             showUsdBars={!proMode || showUsdBars}
-            refreshBusy={refreshQuotaMutation.busy}
-            onRefreshQuota={() => void refreshQuotaMutation.run(() => consoleApi('/accounts/refresh-quota', 'POST'))}
+            refreshBusy={quotaRefresh.busy}
+            onRefreshQuota={() => void quotaRefresh.run()}
             onSelectSpan={(fromIso, toIso) =>
               navigate(requestsDrillHref({ from: fromIso, toExclusive: toIso }))
             }

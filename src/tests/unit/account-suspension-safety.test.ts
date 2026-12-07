@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AccountLeaseSuspensionPolicy } from '@/modules/proxy-gateway/server/account-lease-suspension-policy';
 import { AccountLeaseQuotaRefreshPolicy } from '@/modules/proxy-gateway/server/account-lease-quota-refresh-policy';
 import { AccountLeaseService } from '@/modules/proxy-gateway/server/account-lease.service';
+import { RateLimitTracker } from '@/modules/proxy-gateway/server/rate-limit-tracker';
 import type { AccountLeaseAccountStore, AccountLeaseUpstream } from '@/modules/proxy-gateway/server/account-lease-adapters';
 import type { AccountLeaseTokenData } from '@/modules/proxy-gateway/server/account-lease-token-types';
 import { ConsoleAccountsService } from '@/admin-console/console-accounts.service';
@@ -119,7 +120,7 @@ describe('account suspension fencing', () => {
     const fetchQuota = vi.fn().mockRejectedValueOnce(new Error('HTTP 401')).mockRejectedValueOnce(new Error('TOS_VIOLATION'));
     const policy = new AccountLeaseQuotaRefreshPolicy({ accountStore: f.store, upstream: {...f.upstream, fetchQuota},
       getTokenCache: () => tokens, hydrateTokenIfNeeded: vi.fn().mockResolvedValue(true), hydrateTokenAfterAuthFailure: vi.fn().mockResolvedValue(true),
-      setLockoutUntilIso: vi.fn(() => true), suspendAccount: suspend, logger: {log: vi.fn(), warn: vi.fn()} });
+      getRateLimitTracker: () => new RateLimitTracker(), suspendAccount: suspend, logger: {log: vi.fn(), warn: vi.fn()} });
     await policy.refreshQuotaCatalog({force: true});
     expect(fetchQuota).toHaveBeenCalledTimes(2); expect(suspend).toHaveBeenCalledWith('A'); expect(tokens.has('A')).toBe(false);
   });

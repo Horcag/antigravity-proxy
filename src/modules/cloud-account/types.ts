@@ -18,6 +18,7 @@ export interface CloudTokenData {
 
 export interface CloudQuotaModelInfo {
   percentage: number;
+  remaining_fraction?: number;
   resetTime: string;
   display_name?: string;
   supports_images?: boolean;
@@ -91,6 +92,7 @@ export const CloudTokenDataSchema = z.object({
 
 export const CloudQuotaModelInfoSchema = z.object({
   percentage: z.number(),
+  remaining_fraction: z.number().min(0).max(1).optional(),
   resetTime: z.string(),
   display_name: z.string().optional(),
   supports_images: z.boolean().optional(),

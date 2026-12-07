@@ -1,6 +1,7 @@
 import { BadRequestException, Controller, Get, Query, UseGuards } from '@nestjs/common';
 import { z } from 'zod';
 import { getAccountStats, getRequestHistory, getUsageSummary } from '@/observability/request-history';
+import { nativeMetadataAuditor } from '@/modules/proxy-gateway/server/native-metadata-audit';
 import { ConsoleGuard } from './session.service';
 const filtersSchema = z.object({
   limit: z.coerce.number().int().min(1).max(500).optional(),
@@ -34,6 +35,7 @@ export class ConsoleObservationController {
     return { ...getUsageSummary(selected, granularity), accounts: getAccountStats(selected) };
   }
   @Get('account-stats') accountStats(@Query() query: unknown) { return getAccountStats(filters(query)); }
+  @Get('native-metadata-audit') nativeMetadataAudit() { return nativeMetadataAuditor.getSnapshot(); }
   @Get('metadata') metadata() {
     return { backend: 'antigravity-proxy', api_version: 1,
       capabilities: ['accounts', 'oauth_callback', 'oauth_manual_callback', 'quota_refresh', 'quota_analytics', 'quota_pricing', 'models', 'aliases', 'projects', 'settings', 'requests', 'statistics', 'account_stats'],

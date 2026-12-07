@@ -334,21 +334,17 @@ describe('GoogleAPIService OAuth and AI credits', () => {
     await expect(GoogleAPIService.fetchAICredits('')).resolves.toBeNull();
   });
 
-  it('merges quota summary and AI credits when both optional lookups succeed', async () => {
-    vi.spyOn(GoogleAPIService, 'fetchProjectContext').mockResolvedValue({
-      projectId: 'safe-project-id',
-      subscriptionTier: 'pro',
-    });
-    vi.stubGlobal(
-      'fetch',
-      vi.fn().mockResolvedValue({ ok: true, json: vi.fn().mockResolvedValue({ models: {} }) }),
-    );
+  it('keeps sub-percent model quota when merging quota summary and AI credits', async () => {
+    vi.spyOn(GoogleAPIService, 'fetchProjectContext').mockResolvedValue({ projectId: 'safe-project-id' });
+    const models = { 'gemini-4-neon-high': { quotaInfo: { remainingFraction: 0.0019 } } };
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: true, json: vi.fn().mockResolvedValue({ models }) }));
     vi.spyOn(GoogleAPIService as any, 'fetchQuotaSummary').mockResolvedValue([
       { display_name: 'Gemini Models', buckets: [] },
     ]);
     vi.spyOn(GoogleAPIService, 'fetchAICredits').mockResolvedValue({ credits: 12, expiryDate: '' });
 
     await expect(GoogleAPIService.fetchQuota('access-token')).resolves.toMatchObject({
+      models: { 'gemini-4-neon-high': { percentage: 0, remaining_fraction: 0.0019 } },
       quota_groups: [{ display_name: 'Gemini Models', buckets: [] }],
       ai_credits: { credits: 12, expiryDate: '' },
     });

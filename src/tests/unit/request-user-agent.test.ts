@@ -13,6 +13,8 @@ beforeEach(() => {
   get.mockReset();
   get.mockRejectedValue(new Error('Version discovery unavailable'));
   vi.stubEnv('AG_PROXY_UPSTREAM_VERSION', '');
+  vi.stubEnv('HOME', '/nonexistent-antigravity-test-home');
+  vi.stubEnv('USERPROFILE', '/nonexistent-antigravity-test-home');
   vi.stubEnv('NODE_ENV', 'production');
   vi.stubEnv('VITEST', 'false');
 });

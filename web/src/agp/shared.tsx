@@ -13,14 +13,16 @@ import {
 import { consoleApi, display } from './api';
 import { formatSamaraTime } from './time';
 export { Card, Button, display };
-export function useResource<T>(path: string) {
+export function useResource<T>(path: string, pollMs?: number) {
   const requestVersion = useRef(0);
+  const pending = useRef(false);
   const [data, setData] = useState<T>();
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
   const [updated, setUpdated] = useState('');
   const refresh = useCallback(async () => {
     const version = ++requestVersion.current;
+    pending.current = true;
     setLoading(true);
     setError('');
     try {
@@ -32,7 +34,10 @@ export function useResource<T>(path: string) {
       if (version === requestVersion.current)
         setError(e instanceof Error ? e.message : 'Не удалось загрузить данные');
     } finally {
-      if (version === requestVersion.current) setLoading(false);
+      if (version === requestVersion.current) {
+        pending.current = false;
+        setLoading(false);
+      }
     }
   }, [path]);
   const invalidate = useCallback(() => {
@@ -43,6 +48,18 @@ export function useResource<T>(path: string) {
     void refresh();
     return invalidate;
   }, [refresh, invalidate]);
+  useEffect(() => {
+    if (!pollMs) return;
+    function poll() {
+      if (document.visibilityState === 'visible' && !pending.current) void refresh();
+    }
+    const timer = window.setInterval(poll, pollMs);
+    document.addEventListener('visibilitychange', poll);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', poll);
+    };
+  }, [pollMs, refresh]);
   return { data, error, loading, updated, refresh };
 }
 export function ResourceState({

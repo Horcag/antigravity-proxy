@@ -3,7 +3,7 @@ import { Readable } from 'node:stream';
 import { isObjectLike, isString } from 'lodash-es';
 import { classifyUpstreamFailure, safeDecodeErrorBody } from '../upstream-failure';
 import { sanitizeLogString } from '../cloudcode-diagnostics';
-import { throwIfUpstreamRequestCanceled, UpstreamRequestError } from './upstream-error';
+import { throwIfUpstreamRequestCanceled, UpstreamRequestError, type SanitizedAccessCheckEvidence } from './upstream-error';
 
 const READABLE_ERROR_STATUS_MIN = 400;
 
@@ -112,12 +112,36 @@ export function formatSafeUpstreamErrorDetail(error: AxiosError): string | undef
   return sanitizeLogString(evidence.safeMessage) || undefined;
 }
 
+export function extractAccessCheckEvidence(
+  status: number | undefined,
+  responseData: unknown,
+  headers?: unknown,
+): SanitizedAccessCheckEvidence | undefined {
+  if (!status || status < 400) return undefined;
+  const rawText = toClassificationText(responseData);
+  if (!rawText) return undefined;
+  const evidence = classifyUpstreamFailure({
+    statusCode: status,
+    headers: (isObjectLike(headers) ? headers : {}) as Record<string, string | string[] | undefined>,
+    errorText: rawText,
+  });
+  const isActionable =
+    (evidence.ruleId === 'google.tos.violation' && evidence.confidence === 'explicit')
+    || evidence.ruleId === 'google.account.validation-required'
+    || evidence.ruleId === 'google.account.ineligible';
+  if (!isActionable) return undefined;
+  const { rawErrorText: _discarded, ...sanitized } = evidence;
+  void _discarded;
+  return sanitized;
+}
+
 export function toGeminiUpstreamRequestError(error: AxiosError): UpstreamRequestError {
   const status = error.response?.status;
   return new UpstreamRequestError({
     status,
     headers: { retryAfter: extractRetryAfterHeader(error.response?.headers) },
     reason: classifyAxiosFailure(status, error.response?.data, error.message),
+    accessCheckEvidence: extractAccessCheckEvidence(status, error.response?.data, error.response?.headers),
   });
 }
 

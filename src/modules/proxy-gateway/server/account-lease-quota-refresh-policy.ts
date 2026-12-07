@@ -1,10 +1,14 @@
+import { randomInt } from 'node:crypto';
 import type { AccountLeaseAccountStore, AccountLeaseUpstream } from './account-lease-adapters';
-import type { CloudQuotaData } from '@/modules/cloud-account/types';
+import { runWithGoTransportKey } from './go-upstream-transport';
+import { extractBearerToken, extractPassiveQuotaUpdate, findAccountIdByAccessToken } from './passive-native-quota';
+import type { QuotaProjectionEndpointKind } from './cloudcode-quota-projection';
+import type { CloudQuotaData, CloudQuotaModelInfo } from '@/modules/cloud-account/types';
 import { tryRecordQuotaSnapshot } from '@/observability/request-history';
 import { isAICreditsAuthenticationError } from '@/modules/cloud-account/services/ai-credits-authentication-error';
-import { buildAccountLeaseQuotaSnapshot } from './account-lease-quota-policy';
-import type { AccountLeaseTokenData } from './account-lease-token-types';
-import { RateLimitReason } from './rate-limit-tracker';
+import { buildAccountLeaseQuotaSnapshot, QUOTA_REFRESH_INTERVAL_MS } from './account-lease-quota-policy';
+import { normalizeModelId, type AccountLeaseTokenData } from './account-lease-token-types';
+import { RateLimitReason, type RateLimitTracker } from './rate-limit-tracker';
 import { proxyModelAvailabilityStore } from './proxy-model-availability-store';
 
 interface AccountLeaseQuotaRefreshLogger {
@@ -17,6 +21,7 @@ export interface AccountLeaseQuotaCatalogRefreshResult {
   skipped: number;
   failed: number;
   account_ids: string[];
+  retry_after_seconds?: number;
 }
 
 interface AccountLeaseQuotaRefreshPolicyOptions {
@@ -33,20 +38,47 @@ interface AccountLeaseQuotaRefreshPolicyOptions {
     tokenData: AccountLeaseTokenData,
     nowSeconds: number,
   ) => Promise<boolean>;
-  setLockoutUntilIso: (
-    accountId: string,
-    resetTime: string,
-    reason: RateLimitReason,
-    model?: string,
-  ) => boolean;
+  getRateLimitTracker: () => RateLimitTracker;
   suspendAccount: (accountId: string) => Promise<void>;
   logger: AccountLeaseQuotaRefreshLogger;
+  backgroundStaggerDelayMs?: () => number;
 }
 
-export const QUOTA_REFRESH_INTERVAL_MS = 10 * 60 * 1000;
+export { QUOTA_REFRESH_INTERVAL_MS } from './account-lease-quota-policy';
 const QUOTA_REFRESH_FAILURE_COOLDOWN_MS = 60 * 1000;
 const QUOTA_REFRESH_FORCE_COOLDOWN_MS = 60 * 1000;
 const QUOTA_REFRESH_CONCURRENCY = 2;
+
+function defaultBackgroundStaggerDelayMs(): number {
+  if (process.env.NODE_ENV === 'test' || process.env.VITEST === 'true') {
+    return 0;
+  }
+  return randomInt(3000, 8001);
+}
+
+function waitAbortable(ms: number, signal?: AbortSignal): Promise<void> {
+  if (ms <= 0 || signal?.aborted) return Promise.resolve();
+  return new Promise<void>((resolve) => {
+    const onAbort = () => { clearTimeout(timer); resolve(); };
+    const timer = setTimeout(() => { signal?.removeEventListener('abort', onAbort); resolve(); }, ms);
+    timer.unref?.();
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+function shuffleAccountIds(ids: string[]): string[] {
+  const copy = [...ids];
+  for (let i = copy.length - 1; i > 0; i--) {
+    const j = randomInt(i + 1);
+    [copy[i], copy[j]] = [copy[j], copy[i]];
+  }
+  return copy;
+}
+
+function hasReportedRemainingQuota(modelQuota: CloudQuotaModelInfo | undefined): boolean {
+  const fraction = modelQuota?.remaining_fraction ?? 0;
+  return fraction > 0 && fraction <= 1;
+}
 
 export class AccountLeaseQuotaRefreshPolicy {
   private readonly accountRefreshLocks = new Map<string, Promise<boolean | null>>();
@@ -56,6 +88,7 @@ export class AccountLeaseQuotaRefreshPolicy {
   private lastCatalogRefreshMs = 0;
   private generation = 0;
   private snapshotReloadGeneration?: number;
+  private catalogAbortController?: AbortController;
 
   constructor(private readonly options: AccountLeaseQuotaRefreshPolicyOptions) {}
 
@@ -63,6 +96,8 @@ export class AccountLeaseQuotaRefreshPolicy {
     this.generation += 1;
     this.lastCatalogRefreshMs = 0;
     this.forceRefreshCooldownUntil = 0;
+    this.catalogAbortController?.abort();
+    this.catalogAbortController = undefined;
   }
 
   beginSnapshotReload(): number {
@@ -99,13 +134,14 @@ export class AccountLeaseQuotaRefreshPolicy {
   ): boolean {
     const tokenData = this.options.getTokenCache().get(accountId);
     // A scheduled reset by itself says nothing about exhaustion.
-    if (!model || tokenData?.model_quotas[model] !== 0) {
+    if (!model || tokenData?.model_quotas[model] !== 0 ||
+      hasReportedRemainingQuota(tokenData.quota?.models[model])) {
       return false;
     }
 
     const resetTime = tokenData.model_reset_times[model];
     return Date.parse(resetTime) > Date.now() &&
-      this.options.setLockoutUntilIso(accountId, resetTime, reason, model);
+      this.options.getRateLimitTracker().setLockoutUntilIso(accountId, resetTime, reason, model);
   }
 
   async refreshQuotaCatalog(options: {
@@ -141,6 +177,7 @@ export class AccountLeaseQuotaRefreshPolicy {
         skipped: this.options.getTokenCache().size,
         failed: 0,
         account_ids: [],
+        retry_after_seconds: Math.ceil((this.forceRefreshCooldownUntil - nowMs) / 1000),
       };
     }
 
@@ -164,21 +201,35 @@ export class AccountLeaseQuotaRefreshPolicy {
     nowMs: number;
     generation: number;
   }): Promise<AccountLeaseQuotaCatalogRefreshResult> {
-    const accountIds = Array.from(this.options.getTokenCache().keys());
+    const rawAccountIds = Array.from(this.options.getTokenCache().keys());
+    const accountIds = options.force ? rawAccountIds : shuffleAccountIds(rawAccountIds);
     const result: AccountLeaseQuotaCatalogRefreshResult = {
       refreshed: 0,
       skipped: 0,
       failed: 0,
       account_ids: [],
     };
+    const abortController = new AbortController();
+    this.catalogAbortController = abortController;
+    const getStaggerMs = this.options.backgroundStaggerDelayMs ?? defaultBackgroundStaggerDelayMs;
 
     let cursor = 0;
     const worker = async (): Promise<void> => {
       for (;;) {
-        const accountId = accountIds[cursor];
+        if (this.generation !== options.generation || this.snapshotReloadGeneration !== undefined || abortController.signal.aborted) {
+          return;
+        }
+        const index = cursor;
+        const accountId = accountIds[index];
         cursor += 1;
         if (!accountId) {
           return;
+        }
+        if (!options.force && index > 0) {
+          await waitAbortable(getStaggerMs(), abortController.signal);
+          if (this.generation !== options.generation || this.snapshotReloadGeneration !== undefined || abortController.signal.aborted) {
+            return;
+          }
         }
 
         const refreshed = await this.refreshAccountQuota(accountId, options);
@@ -193,11 +244,18 @@ export class AccountLeaseQuotaRefreshPolicy {
       }
     };
 
-    await Promise.all(
-      Array.from({ length: Math.min(QUOTA_REFRESH_CONCURRENCY, accountIds.length) }, () =>
-        worker(),
-      ),
-    );
+    const concurrency = options.force ? QUOTA_REFRESH_CONCURRENCY : 1;
+    try {
+      await Promise.all(
+        Array.from({ length: Math.min(concurrency, accountIds.length) }, () =>
+          worker(),
+        ),
+      );
+    } finally {
+      if (this.catalogAbortController === abortController) {
+        this.catalogAbortController = undefined;
+      }
+    }
 
     const completedAtMs = Date.now();
     if (result.refreshed > 0 || accountIds.length === 0) {
@@ -227,6 +285,11 @@ export class AccountLeaseQuotaRefreshPolicy {
 
     const cooldownUntil = this.accountFailureCooldownUntil.get(accountId) ?? 0;
     if (cooldownUntil > options.nowMs) {
+      return Promise.resolve(null);
+    }
+    const existingToken = this.options.getTokenCache().get(accountId);
+    if (!options.force && existingToken?.last_successful_quota_refresh_at &&
+      options.nowMs - existingToken.last_successful_quota_refresh_at < QUOTA_REFRESH_INTERVAL_MS) {
       return Promise.resolve(null);
     }
 
@@ -263,9 +326,11 @@ export class AccountLeaseQuotaRefreshPolicy {
       }
       const latestToken = this.options.getTokenCache().get(accountId) ?? tokenData;
       currentToken = latestToken;
-      const latestQuota = await this.options.upstream.fetchQuota(
-        latestToken.access_token,
-        latestToken.upstream_proxy_url,
+      const latestQuota = await runWithGoTransportKey(`account:${accountId}`, () =>
+        this.options.upstream.fetchQuota(
+          latestToken.access_token,
+          latestToken.upstream_proxy_url,
+        ),
       );
       if (!this.canApplyQuotaRefresh(accountId, latestToken, generation)) {
         return null;
@@ -331,6 +396,18 @@ export class AccountLeaseQuotaRefreshPolicy {
     return false;
   }
 
+  observePassiveQuota(endpointKind: QuotaProjectionEndpointKind, rawPayload: Record<string, unknown>, authorizationHeader?: string, nowMs = Date.now()): boolean {
+    if (this.snapshotReloadGeneration !== undefined) return false;
+    const accessToken = extractBearerToken(authorizationHeader);
+    if (!accessToken) return false;
+    const accountId = findAccountIdByAccessToken(this.options.getTokenCache(), accessToken);
+    if (!accountId) return false;
+    const tokenData = this.options.getTokenCache().get(accountId);
+    if (!tokenData) return false;
+    const updatedQuota = extractPassiveQuotaUpdate(endpointKind, rawPayload, tokenData.quota);
+    return updatedQuota ? this.applyQuotaRefresh(accountId, tokenData, updatedQuota, nowMs, this.generation) : false;
+  }
+
   private applyQuotaRefresh(
     accountId: string,
     tokenData: AccountLeaseTokenData,
@@ -360,6 +437,14 @@ export class AccountLeaseQuotaRefreshPolicy {
     tokenData.model_forwarding_rules = extractedState.modelForwardingRules;
     const tokenCache = this.options.getTokenCache();
     tokenCache.set(accountId, tokenData);
+    // A later catalog response can report usable quota even when its display percentage is zero.
+    const tracker = this.options.getRateLimitTracker();
+    for (const [model, quota] of Object.entries(quotaSnapshot.models)) {
+      const modelId = normalizeModelId(model);
+      if (modelId && hasReportedRemainingQuota(quota)) {
+        tracker.clearStaleQuotaLockout(accountId, modelId, refreshedAt - QUOTA_REFRESH_INTERVAL_MS);
+      }
+    }
     proxyModelAvailabilityStore.clearCapabilityFailuresForModels(
       accountId,
       Object.keys(extractedState.modelQuotas),

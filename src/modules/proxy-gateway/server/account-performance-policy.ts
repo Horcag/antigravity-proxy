@@ -96,6 +96,19 @@ export class AccountPerformancePolicy {
     return 0.45 * quota + 0.35 * latency + 0.2 * (1 - failures) - 0.05 * cooldown;
   }
 
+  healthScore(input: Omit<AccountPerformanceScoreInput, 'remainingQuotaPercent'>): number {
+    const now = this.now();
+    const current = this.getFreshState(this.state.get(this.key(input.accountId, input.effectiveModel)), now);
+    const latency = current?.ttftMs === undefined
+      ? 0.5
+      : 1 - clamp(current.ttftMs / TTFT_MAX_MS, 0, 1);
+    const failures = clamp(current?.failureEwma ?? 0, 0, 1);
+    const cooldown = Number.isFinite(input.remainingCooldownMs)
+      ? clamp((input.remainingCooldownMs as number) / COOLDOWN_MAX_MS, 0, 1)
+      : 0;
+    return 0.6 * latency + 0.4 * (1 - failures) - 0.1 * cooldown;
+  }
+
   resetAccounts(accountIds: ReadonlySet<string>): void {
     const normalizedAccountIds = new Set([...accountIds].map(normalizeKeyPart));
     for (const key of this.state.keys()) {

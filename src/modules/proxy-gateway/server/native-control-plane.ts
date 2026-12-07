@@ -1,10 +1,14 @@
 import http from 'node:http';
 import http2 from 'node:http2';
-import https from 'node:https';
 import { Transform } from 'node:stream';
 import { getServerConfig } from '../../../server/server-config';
 import { parseTargetAuthority } from './cert/ca-manager';
 import { composeAttemptRequest } from './cloudcode-request-adapter';
+import { openUpstreamHttpsRequest } from './go-upstream-transport';
+import { copyEndToEndHeaders } from './native-upstream-headers';
+import { tryBufferAndProjectQuotaResponse, type PoolQuotaProjectionSnapshot } from './cloudcode-quota-projection';
+import { nativeMetadataAuditor } from './native-metadata-audit';
+import type { PassiveNativeQuotaObserver } from './passive-native-quota';
 
 import { isNativeControlPlaneRequest } from '../../../shared/native-operations';
 export { isNativeControlPlaneRequest } from '../../../shared/native-operations';
@@ -14,6 +18,8 @@ export async function forwardNativeControlPlane(
   res: http.ServerResponse | http2.Http2ServerResponse,
   targetHost: string,
   urlPath: string,
+  getQuotaSnapshot?: () => PoolQuotaProjectionSnapshot,
+  onObservedUpstreamQuota?: PassiveNativeQuotaObserver,
 ): Promise<void> {
   if (!parseTargetAuthority(targetHost) || !isNativeControlPlaneRequest(req.method || 'POST', urlPath)) {
     throw new Error('Native control destination is not permitted');
@@ -25,6 +31,15 @@ export async function forwardNativeControlPlane(
   // The body is streamed unchanged; composeAttemptRequest has not buffered its length.
   delete headers['content-length'];
   if (req.headers['content-length'] !== undefined) headers['content-length'] = req.headers['content-length'];
+  nativeMetadataAuditor.observe({
+    urlPath,
+    isControlPlane: true,
+    incomingHeaders: req.headers,
+    outgoingHeaders: headers,
+    transportKey: 'client:passthrough',
+    hasDedicatedProxy: false,
+    alignProjectContext: getServerConfig()?.native_align_project_context === true,
+  });
 
   await new Promise<void>((resolve) => {
     let settled = false;
@@ -87,17 +102,33 @@ export async function forwardNativeControlPlane(
     res.once('finish', onFinished);
     limiter.once('error', () => fail(bytes > 64 * 1024 * 1024 ? 413 : 502));
     try {
-      upstream = https.request({ hostname: targetHost, port: 443, path: urlPath, method: req.method || 'POST', headers }, (incoming) => {
+      upstream = openUpstreamHttpsRequest({ hostname: targetHost, port: 443, path: urlPath, method: req.method || 'POST', headers, transportKey: 'client:passthrough' }, (incoming) => {
         if (settled) { incoming.destroy(); return; }
         response = incoming;
-        const responseHeaders = composeAttemptRequest({
-          rawBody: Buffer.alloc(0), reqHeaders: incoming.headers, targetHost, method: 'GET', urlPath,
-        }).headers;
+        const responseHeaders = copyEndToEndHeaders(incoming.headers);
         delete responseHeaders.host;
-        try { (res as http.ServerResponse).writeHead(incoming.statusCode ?? 502, responseHeaders); } catch { fail(502); return; }
+        const statusCode = incoming.statusCode ?? 502;
+        const downstream = res as http.ServerResponse;
         incoming.once('error', () => fail(502));
         incoming.once('aborted', () => fail(502));
-        incoming.pipe(res);
+        const relay = async () => {
+          const projected = await tryBufferAndProjectQuotaResponse({
+            urlPath, statusCode, headers: responseHeaders, firstChunk: null,
+            bodyStream: incoming, req, res, isClientAborted: () => settled, getSnapshot: getQuotaSnapshot,
+            onObservedUpstreamQuota, authorizationHeader: req.headers.authorization,
+          });
+          if (settled || (projected.handled && projected.aborted)) return;
+          if (incoming.destroyed && !incoming.complete) { fail(502); return; }
+          if (projected.handled) {
+            downstream.writeHead(statusCode, projected.headers);
+            res.end(projected.body);
+            return;
+          }
+          downstream.writeHead(statusCode, responseHeaders);
+          if (projected.initialChunk) downstream.write(projected.initialChunk);
+          incoming.pipe(res);
+        };
+        void relay().catch(() => fail(502));
       });
       upstream.once('error', () => fail(502));
       req.pipe(limiter).pipe(upstream);

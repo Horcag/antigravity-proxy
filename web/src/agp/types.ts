@@ -8,7 +8,7 @@ export interface AccessCheck {
   comparison: 'restored' | 'same' | 'changed' | 'first';
   previous_reason?: string;
   previous_checked_at?: string;
-  evidence: { stage: string; model?: string; http_status?: number; rule_id?: string };
+  evidence: { stage: string; model?: string; http_status?: number; rule_id?: string; validation_url?: string };
 }
 export interface Account {
   id: string;
@@ -19,6 +19,10 @@ export interface Account {
   status_reason?: string;
   disabled: boolean;
   review_required: boolean;
+  is_preferred?: boolean;
+  is_native_client?: boolean;
+  active_sessions?: number;
+  native_pinned_sessions?: number;
   access_check?: AccessCheck | null;
   quota?: {
     models: Record<string, { percentage: number; resetTime: string; display_name?: string }>;
@@ -40,6 +44,34 @@ export interface Account {
   created_at?: string;
   last_used?: string;
 }
+export interface ActiveSessionBinding {
+  session_key: string;
+  account_id: string;
+  state: 'active' | 'migrating';
+  last_activity_at: number;
+  expires_at: number;
+}
+export interface PreferredAccountState {
+  preferred_account_id: string | null;
+  account: {
+    id: string;
+    provider: string;
+    name: string | null;
+    avatar_url: string | null;
+    status: string;
+    is_active: boolean;
+  } | null;
+  native_session_pinning: boolean;
+  active_sessions: ActiveSessionBinding[];
+  total_active_sessions: number;
+  total_native_pinned_sessions: number;
+  native_client?: {
+    account_id: string | null;
+    email: string | null;
+    detected_at: number;
+    source: string;
+  } | null;
+}
 export interface Project {
   id: string;
   name: string;
@@ -48,6 +80,9 @@ export interface Project {
   api_key?: string;
 }
 export interface Settings {
+  native_session_pinning?: boolean;
+  native_align_project_context?: boolean;
+  http_api_enabled?: boolean;
   scheduling_mode: string;
   max_wait_seconds: number;
   max_concurrency_per_account: number;

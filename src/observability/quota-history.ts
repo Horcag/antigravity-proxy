@@ -5,7 +5,9 @@ import { safeLabel } from './metadata';
 import type { HourlyRollupRow, QuotaPoolId, QuotaSnapshotRow, QuotaWindowKind } from './quota-analytics-types';
 
 export const SNAPSHOT_RETENTION_DAYS = 90;
-const SNAPSHOT_HEARTBEAT_MS = 30 * 60_000;
+// Stay below the minimum scheduled refresh interval (10m + 1-6m jitter) so idle
+// accounts record a heartbeat on every scheduled pass while rapid refreshes dedupe.
+const SNAPSHOT_HEARTBEAT_MS = 8 * 60_000;
 const PRUNE_THROTTLE_MS = 5 * 60_000;
 
 export interface ExtractedQuotaBucket {
@@ -21,20 +23,22 @@ function normalizeMs(ts: number | undefined, fallback: number): number {
   return ts < 1e12 ? Math.floor(ts * 1000) : Math.floor(ts);
 }
 
-function classifyBucketPool(groupText: string, bucketText: string): QuotaPoolId | null {
-  const combined = `${groupText} ${bucketText}`.toLowerCase();
-  if (/claude|gpt|3p/.test(combined)) return 'third_party';
-  if (/argon/.test(combined)) return 'argon';
-  if (/gemini/.test(combined)) return 'gemini';
+function classifyBucketPool(text: string): QuotaPoolId | null {
+  const lower = text.toLowerCase();
+  if (/claude|gpt|3p/.test(lower)) return 'third_party';
+  if (/argon/.test(lower)) return 'argon';
+  if (/gemini/.test(lower)) return 'gemini';
   return null;
 }
 
 export function extractQuotaBuckets(quota: CloudQuotaData, observedMs: number): ExtractedQuotaBucket[] {
   const result = new Map<string, ExtractedQuotaBucket>();
   for (const group of quota.quota_groups ?? []) {
-    const groupText = `${group.display_name ?? ''} ${group.description ?? ''}`;
     for (const bucket of group.buckets ?? []) {
-      const pool = classifyBucketPool(groupText, `${bucket.bucket_id ?? ''} ${bucket.display_name ?? ''} ${bucket.description ?? ''}`);
+      // The description can list models from several families in a shared bucket.
+      const pool = classifyBucketPool(bucket.bucket_id ?? '')
+        ?? classifyBucketPool(bucket.display_name ?? '')
+        ?? classifyBucketPool(group.display_name ?? '');
       if (!pool || !Number.isFinite(bucket.remaining_fraction)) continue;
       const rawWin = `${bucket.window ?? ''} ${bucket.bucket_id ?? ''}`.toLowerCase();
       const window: QuotaWindowKind = rawWin.includes('5h') ? '5h' : 'weekly';
@@ -141,6 +145,10 @@ export class QuotaHistoryRepository {
       );
       CREATE INDEX IF NOT EXISTS hourly_usage_rollups_time ON hourly_usage_rollups(hour_ms);
     `);
+    this.db.prepare(`
+      UPDATE quota_snapshots SET pool = 'gemini'
+      WHERE pool = 'argon' AND bucket_id IN ('gemini-weekly', 'gemini-5h')
+    `).run();
   }
 
   recordQuotaSnapshot(accountId: string, quota: CloudQuotaData, observedMsInput?: number): number {

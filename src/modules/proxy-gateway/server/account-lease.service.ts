@@ -40,8 +40,8 @@ import {
 } from './account-lease-limit-policy';
 import { AccountLeaseConfigPolicy } from './account-lease-config-policy';
 import { proxyModelAvailabilityStore } from './proxy-model-availability-store';
-import { AccountPerformancePolicy } from './account-performance-policy';
-import { CaManager } from './cert/ca-manager'; import { waitForAdmissionSlot } from './admission-wait'; import { buildPoolQuotaProjectionSnapshot } from './account-lease-quota-policy';
+import { AccountPerformancePolicy } from './account-performance-policy'; import { pickEarliestResetEntry } from './account-lease-earliest-reset-policy'; import { NativeClientIdentityTracker, type NativeClientIdentitySnapshot } from './native-client-identity'; import { nativeMetadataAuditor } from './native-metadata-audit';
+import { CaManager } from './cert/ca-manager'; import { waitForAdmissionSlot } from './admission-wait'; import { buildPoolQuotaProjectionSnapshot, getModelQuotaBlockDeadline } from './account-lease-quota-policy';
 import {
   authorizesMigration,
   CacheAffinityCoordinator,
@@ -76,6 +76,7 @@ export class Mutex {
   }
 }
 export interface GetNextTokenOptions {
+  requiredAccountId?: string;
   sessionKey?: string;
   excludeAccountIds?: string[];
   model?: string;
@@ -136,6 +137,7 @@ export class AccountLeaseService implements OnModuleInit, OnModuleDestroy {
   private readonly accountReservations = new Map<string, Set<string>>();
   private readonly accountBreakerGenerations = new Map<string, number>();
   private readonly performancePolicy = new AccountPerformancePolicy();
+  private readonly nativeClientIdentity = new NativeClientIdentityTracker();
   private readonly suspensionPolicy: AccountLeaseSuspensionPolicy;
   constructor(
     @Optional()
@@ -154,8 +156,7 @@ export class AccountLeaseService implements OnModuleInit, OnModuleDestroy {
         this.hydrationPolicy.refreshSelectedTokenIfNeeded(accountId, tokenData, nowSeconds),
       hydrateTokenAfterAuthFailure: (accountId, tokenData, nowSeconds) =>
         this.hydrationPolicy.refreshSelectedTokenAfterAuthFailure(accountId, tokenData, nowSeconds),
-      setLockoutUntilIso: (accountId, resetTime, reason, model) =>
-        this.rateLimitTracker.setLockoutUntilIso(accountId, resetTime, reason, model),
+      getRateLimitTracker: () => this.rateLimitTracker,
       logger: this.logger,
     });
     this.tokenCache = new AccountLeaseTokenCache({
@@ -197,7 +198,7 @@ export class AccountLeaseService implements OnModuleInit, OnModuleDestroy {
       getTokens: () => this.tokens, setTokens: (tokens) => { this.tokens = tokens; },
       onCacheChange: () => {
         this.selectionPolicy.clearSessionBindingsForUnavailableAccounts(new Set(this.tokens.keys()));
-        this.performancePolicy.resetAccounts(new Set(this.tokens.keys()));
+        this.performancePolicy.resetAccounts(new Set(this.tokens.keys())); this.nativeClientIdentity.reconcileWithTokens(this.tokens); nativeMetadataAuditor.auditPool(this.tokens);
       },
     });
   }
@@ -212,7 +213,7 @@ export class AccountLeaseService implements OnModuleInit, OnModuleDestroy {
   async onModuleInit() {
     await ProductionOwnerGate.acquireExclusiveOwnership();
     await this.loadAccounts();
-    void runReleaseBackground(() => this.refreshQuotaCatalog({ force: true })).catch((err) => this.logger.warn('Startup quota refresh failed', err));
+    void runReleaseBackground(() => this.refreshQuotaCatalog({ force: false })).catch((err) => this.logger.warn('Startup quota refresh failed', err));
     this.startQuotaCatalogRefreshTimer();
   }
   async onModuleDestroy() {
@@ -239,14 +240,14 @@ export class AccountLeaseService implements OnModuleInit, OnModuleDestroy {
       ...this.rateLimitTracker.peekActiveLockouts(now), ...this.limitPolicy.peekActiveAccountCooldowns(now)];
     return resolveAccountPoolCapacityFailure([...this.tokens.entries()]
       .filter(([, token]) => token.status !== 'expired')
-      .map(([accountId]) => {
+      .map(([accountId, token]) => {
         const requestable = this.modelPolicy.isModelRequestableForAccount(accountId, model, { now, readOnly: true });
         const effectiveModel = this.modelPolicy.resolveDynamicModelForAccount(accountId, model, false, !requestable);
         return {
           availability: this.modelPolicy.getModelAvailabilityForAccount(accountId, model, { now, readOnly: true }),
           blocks: blocks.filter((block) => block.accountId === accountId &&
             (!('modelId' in block) || !block.modelId || block.modelId === effectiveModel || (!requestable && block.modelId === model)))
-            .map((block) => ({ ...block, reason: block.reason === 'rate_limit_exceeded' ? 'rate_limited' : block.reason })),
+            .map((block) => ({ reason: block.reason === 'rate_limit_exceeded' ? 'rate_limited' : block.reason, unavailableUntil: getModelQuotaBlockDeadline(token, 'modelId' in block ? block.modelId : undefined, block, now) })),
         };
       }), now);
   }
@@ -387,7 +388,7 @@ export class AccountLeaseService implements OnModuleInit, OnModuleDestroy {
       ),
     };
   }
-  getPoolQuotaProjectionSnapshot(now = Date.now()) { return buildPoolQuotaProjectionSnapshot({ tokens: this.tokens, availabilityEntries: proxyModelAvailabilityStore.peekSnapshot(now), lockouts: this.rateLimitTracker.peekActiveLockouts(now), accountCooldownIds: this.limitPolicy.peekActiveAccountCooldowns(now).map((entry) => entry.accountId) }); }
+  getPoolQuotaProjectionSnapshot(now = Date.now()) { return buildPoolQuotaProjectionSnapshot({ tokens: this.tokens, availabilityEntries: proxyModelAvailabilityStore.peekSnapshot(now), lockouts: this.rateLimitTracker.peekActiveLockouts(now), accountCooldownIds: this.limitPolicy.peekActiveAccountCooldowns(now).map((entry) => entry.accountId) }, now); }
   private selectTemporaryBlock(
     ...entries: Array<TemporaryBlockSource | undefined>
   ): TemporaryBlockSource | undefined {
@@ -406,20 +407,15 @@ export class AccountLeaseService implements OnModuleInit, OnModuleDestroy {
         }
       : undefined;
   }
-  clearAllSessions(): void {
-    this.selectionPolicy.clearSessions();
-  }
-  clearAllRateLimits(): void {
-    this.limitPolicy.clearAllRateLimits();
-  }
-  clearAllWorkReservationsForTesting(): void {
-    this.activeReservations.clear();
-    this.accountReservations.clear();
-  }
-  recordParityError(): void {
-    this.selectionPolicy.recordParityError(this.configPolicy.getSelectionConfig(), this.logger);
-  }
+  clearAllSessions(): void { this.selectionPolicy.clearSessions(); }
+  clearAllRateLimits(): void { this.limitPolicy.clearAllRateLimits(); }
+  clearAllWorkReservationsForTesting(): void { this.activeReservations.clear(); this.accountReservations.clear(); }
+  recordParityError(): void { this.selectionPolicy.recordParityError(this.configPolicy.getSelectionConfig(), this.logger); }
   setPreferredAccount(accountId?: string): void { this.configPolicy.setPreferredAccount(accountId); }
+  listActiveSessions(now = Date.now()) { return this.selectionPolicy.listActiveSessions(now); }
+  getActiveSessionCountsByAccount(now = Date.now()): Map<string, number> { return this.selectionPolicy.getActiveSessionCountsByAccount(now); }
+  repinAllSessions(targetAccountId: string, ttlMs?: number): number { return this.selectionPolicy.repinAllSessions(targetAccountId, Date.now() + (ttlMs ?? this.stickySessionTtlMs)); }
+  repinSession(sessionKey: string, targetAccountId: string, ttlMs?: number): boolean { return this.selectionPolicy.repinSession(sessionKey, targetAccountId, Date.now() + (ttlMs ?? this.stickySessionTtlMs)); }
   isRateLimited(accountIdOrEmail: string, model?: string): boolean { return this.limitPolicy.isRateLimited(accountIdOrEmail, model); }
   markAsRateLimited(accountIdOrEmail: string) { this.limitPolicy.markAsRateLimited(accountIdOrEmail); }
   markAsForbidden(accountIdOrEmail: string, reason?: string) {
@@ -503,7 +499,8 @@ export class AccountLeaseService implements OnModuleInit, OnModuleDestroy {
           if (options?.signal?.aborted) { abortAffinityPlacement(); return null; }
         }
       }
-      let candidateAccountPool = await this.buildCurrentCandidatePool(model, excludedAccountIds, Boolean(options?.allowUnadvertisedModelFallback));
+      const candidates = () => this.buildCurrentCandidatePool(model, excludedAccountIds, Boolean(options?.allowUnadvertisedModelFallback), options?.requiredAccountId);
+      let candidateAccountPool = await candidates();
       const isStickyAvailable = stickyForWait && candidateAccountPool.some(([id]) => id === stickyForWait.accountId);
       const isMigratingTargetAvailable = stickyForWait?.state === 'migrating' && stickyForWait.migratingToAccountId && candidateAccountPool.some(([id]) => id === stickyForWait.migratingToAccountId);
       const migrationAuthorized = authorizesMigration(options?.migrationAuthorization, sessionKey, stickyForWait, options?.requestId);
@@ -522,7 +519,7 @@ export class AccountLeaseService implements OnModuleInit, OnModuleDestroy {
           if (options?.signal?.aborted || Date.now() >= deadline) { abortAffinityPlacement(); return null; }
           await waitForAdmissionSlot(Math.min(25, Math.max(1, deadline - Date.now())), options?.signal);
           if (options?.signal?.aborted) { abortAffinityPlacement(); return null; }
-          candidateAccountPool = await this.buildCurrentCandidatePool(model, excludedAccountIds, Boolean(options?.allowUnadvertisedModelFallback));
+          candidateAccountPool = await candidates();
           if (!candidateAccountPool.some(([accountId]) => accountId === stickyBinding.accountId)) break;
         }
       }
@@ -537,7 +534,7 @@ export class AccountLeaseService implements OnModuleInit, OnModuleDestroy {
         const isCurrentMigratingAvailable = currentBinding?.state === 'migrating' && currentBinding.migratingToAccountId && candidateAccountPool.some(([id]) => id === currentBinding.migratingToAccountId);
         const effectiveStickyId = (currentBinding?.state === 'migrating' && isCurrentMigratingAvailable) ? currentBinding.migratingToAccountId : (isCurrentStickyAvailable ? currentBinding?.accountId : undefined);
         if (currentBinding && options?.deferSessionBinding && !currentMigrationAuthorized) {
-          const freshCandidates = await this.buildCurrentCandidatePool(model, excludedAccountIds, Boolean(options?.allowUnadvertisedModelFallback));
+          const freshCandidates = await candidates();
           candidateAccountPool = effectiveStickyId && freshCandidates.some(([id]) => id === effectiveStickyId) ? freshCandidates.filter(([accountId]) => accountId === effectiveStickyId) : freshCandidates;
         }
         const boundCandidate = effectiveStickyId && !currentMigrationAuthorized && !(
@@ -553,20 +550,18 @@ export class AccountLeaseService implements OnModuleInit, OnModuleDestroy {
         }
         selectedTokenEntry = await this.selectionPolicy.selectCandidate({
           allTokens: candidateAccountPool,
-          getCurrentCandidates: () => this.buildCurrentCandidatePool(model, excludedAccountIds, Boolean(options?.allowUnadvertisedModelFallback)),
+          getCurrentCandidates: candidates,
           sessionKey,
           skipWait: true,
           model,
-          getEffectiveModelForAccount: (id) =>
-            model ? this.modelPolicy.resolveDynamicModelForAccount(id, model, false) : undefined,
-          getPerformanceScore: (id, effectiveModel) =>
-            this.performancePolicy.score({
-              accountId: id,
-              effectiveModel: effectiveModel ?? model ?? '',
-              remainingQuotaPercent:
-                this.tokens.get(id)?.model_quotas?.[effectiveModel ?? model ?? ''],
-              remainingCooldownMs: Math.max(0, (this.accountCooldowns.get(id) ?? currentNow) - currentNow),
-            }),
+          getEffectiveModelForAccount: (id) => model ? this.modelPolicy.resolveDynamicModelForAccount(id, model, false) : undefined,
+          getPerformanceScore: (id, effectiveModel) => this.performancePolicy.score({ accountId: id, effectiveModel: effectiveModel ?? model ?? '', remainingQuotaPercent: this.tokens.get(id)?.model_quotas?.[effectiveModel ?? model ?? ''], remainingCooldownMs: Math.max(0, (this.accountCooldowns.get(id) ?? currentNow) - currentNow) }),
+          pickEarliestResetCandidate: (candidates, getActiveSessions) => pickEarliestResetEntry({
+            candidates, now: currentNow, model, nativeClientAccountId: this.nativeClientIdentity.getActiveAccountId(),
+            getTokenData: (id) => this.tokens.get(id), getWorkload: (id) => getActiveSessions(id) + this.getInFlightWork(id),
+            getEffectiveModelForAccount: (id) => model ? this.modelPolicy.resolveDynamicModelForAccount(id, model, false) : undefined,
+            getHealthScore: (id, effectiveModel) => this.performancePolicy.healthScore({ accountId: id, effectiveModel: effectiveModel ?? model ?? '', remainingCooldownMs: Math.max(0, (this.accountCooldowns.get(id) ?? currentNow) - currentNow) }),
+          }),
           getInFlightCount: (id) => this.getInFlightWork(id),
           now: currentNow,
           accountCooldowns: this.accountCooldowns,
@@ -620,11 +615,6 @@ export class AccountLeaseService implements OnModuleInit, OnModuleDestroy {
         hydrationPromise.catch(() => {});
         finalized = await Promise.race([hydrationPromise, abortPromise]);
         if (options?.signal?.aborted || !finalized) {
-          releaseReservationOnce();
-          abortAffinityPlacement();
-          return null;
-        }
-        if (!finalized) {
           releaseReservationOnce();
           abortAffinityPlacement();
           return null;
@@ -718,8 +708,8 @@ export class AccountLeaseService implements OnModuleInit, OnModuleDestroy {
     }
     return available.length > 0 ? available : unknown;
   }
-  private async buildCurrentCandidatePool(model: string | undefined, excludedAccountIds: ReadonlySet<string>, allowUnadvertisedModelFallback = false): Promise<TokenEntry[]> {
-    const activeTokens = () => Array.from(this.tokens.entries()).filter(([, token]) => token.status !== 'expired');
+  private async buildCurrentCandidatePool(model: string | undefined, excludedAccountIds: ReadonlySet<string>, allowUnadvertisedModelFallback = false, requiredAccountId?: string): Promise<TokenEntry[]> {
+    const activeTokens = () => Array.from(this.tokens.entries()).filter(([id, token]) => token.status !== 'expired' && (!requiredAccountId || id === requiredAccountId));
     let modelCapableAccountPool = this.selectModelCapableAccounts(activeTokens(), model);
     if (model && modelCapableAccountPool.length === 0) {
       await this.refreshQuotaCatalog({ force: true, model });
@@ -971,41 +961,35 @@ export class AccountLeaseService implements OnModuleInit, OnModuleDestroy {
     await this.refreshQuotaCatalog();
     return this.getAllCollectedModels();
   }
-  private getAvailableModelsFromToken(tokenData: TokenData): Set<string> {
-    return this.modelPolicy.getAvailableModelsFromToken(tokenData);
-  }
-  private buildDynamicModelCandidates(modelName: string): string[] | null {
-    return this.modelPolicy.buildDynamicModelCandidates(modelName);
-  }
-  resolveDynamicModelForAccount(accountId: string, mappedModel: string): string {
-    return this.modelPolicy.resolveDynamicModelForAccount(accountId, mappedModel);
-  }
-  markModelUnrequestable(accountId: string, modelId: string): void {
-    this.modelPolicy.markModelUnrequestable(accountId, modelId);
-  }
-  getModelOutputLimitForAccount(accountId: string, modelName: string): number | undefined {
-    return this.modelPolicy.getModelOutputLimitForAccount(accountId, modelName);
-  }
-  getModelThinkingBudgetForAccount(accountId: string, modelName: string): number | undefined {
-    return this.modelPolicy.getModelThinkingBudgetForAccount(accountId, modelName);
-  }
+  private getAvailableModelsFromToken(tokenData: TokenData): Set<string> { return this.modelPolicy.getAvailableModelsFromToken(tokenData); }
+  private buildDynamicModelCandidates(modelName: string): string[] | null { return this.modelPolicy.buildDynamicModelCandidates(modelName); }
+  resolveDynamicModelForAccount(accountId: string, mappedModel: string): string { return this.modelPolicy.resolveDynamicModelForAccount(accountId, mappedModel); }
+  markModelUnrequestable(accountId: string, modelId: string): void { this.modelPolicy.markModelUnrequestable(accountId, modelId); }
+  getModelOutputLimitForAccount(accountId: string, modelName: string): number | undefined { return this.modelPolicy.getModelOutputLimitForAccount(accountId, modelName); }
+  getModelThinkingBudgetForAccount(accountId: string, modelName: string): number | undefined { return this.modelPolicy.getModelThinkingBudgetForAccount(accountId, modelName); }
+  observeNativeClientIdentity(authorizationHeader?: string | string[], projectId?: unknown): void { this.nativeClientIdentity.observeNativeRequest({ authorizationHeader, projectId, getTokens: () => this.tokens }); }
+  observeNativeClientUserInfo(email: unknown, authorizationHeader?: string | string[]): void { this.nativeClientIdentity.observeNativeUserInfo({ email, authorizationHeader, tokens: this.tokens }); }
+  getNativeClientIdentity(): NativeClientIdentitySnapshot | null { return this.nativeClientIdentity.getSnapshot(); }
+  observePassiveNativeQuota(endpointKind: 'fetchAvailableModels' | 'retrieveUserQuotaSummary' | 'retrieveUserQuota', rawPayload: Record<string, unknown>, authorizationHeader?: string): boolean { this.observeNativeClientIdentity(authorizationHeader); return this.quotaRefreshPolicy.observePassiveQuota(endpointKind, rawPayload, authorizationHeader); }
   private startQuotaCatalogRefreshTimer(): void {
     this.stopQuotaCatalogRefreshTimer();
-    this.quotaCatalogRefreshTimer = setInterval(() => {
-      void runReleaseBackground(async () => {
-        try { CaManager.ensureAgyLauncher(); } catch { /* empty */ }
-        return this.refreshQuotaCatalog({ force: true });
-      }).catch((error: unknown) => {
-        this.logger.warn('Scheduled quota catalog refresh failed', error);
-      });
-    }, this.quotaCatalogRefreshIntervalMs);
-    this.quotaCatalogRefreshTimer.unref?.();
+    const scheduleNext = () => {
+      const jitterMs = process.env.NODE_ENV === 'test' || process.env.VITEST === 'true' ? 0 : randomInt(60_000, 360_001);
+      this.quotaCatalogRefreshTimer = setTimeout(() => {
+        if (!this.quotaCatalogRefreshTimer) return;
+        void runReleaseBackground(async () => {
+          try { CaManager.ensureAgyLauncher(); } catch { /* empty */ }
+          return this.refreshQuotaCatalog({ force: false });
+        }).catch((error: unknown) => { this.logger.warn('Scheduled quota catalog refresh failed', error); })
+          .finally(() => { if (this.quotaCatalogRefreshTimer) scheduleNext(); });
+      }, this.quotaCatalogRefreshIntervalMs + jitterMs);
+      this.quotaCatalogRefreshTimer.unref?.();
+    };
+    scheduleNext();
   }
   private stopQuotaCatalogRefreshTimer(): void {
-    if (!this.quotaCatalogRefreshTimer) {
-      return;
-    }
-    clearInterval(this.quotaCatalogRefreshTimer);
+    if (!this.quotaCatalogRefreshTimer) return;
+    clearTimeout(this.quotaCatalogRefreshTimer);
     this.quotaCatalogRefreshTimer = undefined;
   }
 

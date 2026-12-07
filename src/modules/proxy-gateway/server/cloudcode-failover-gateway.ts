@@ -1,9 +1,10 @@
 import { createRelayCompletionPromise, createNativeRelayEnd } from './native-relay-completion';
 import { observeAttemptStart, observeAccountOutcome, observeUpstreamStreamFailure, observeSessionKey, observeGrpcStatus } from '../../../observability/request-context';
+import { recordPassiveAccessCheckFailure, recordPassiveAccessCheckSuccess } from '../../../admin-console/passive-access-check';
 import { observedModelIdentifier } from '../../../observability/metadata';
 import http from 'node:http';
 import http2 from 'node:http2';
-import https from 'node:https';
+import { dispatchUpstreamHttpsCall } from './cloudcode-upstream-call';
 import crypto from 'node:crypto';
 import zlib from 'node:zlib';
 import type { Readable } from 'node:stream';
@@ -11,19 +12,19 @@ import { logger } from '../../../shared/logging/logger';
 import { getServerConfig } from '../../../server/server-config';
 import { observeNativeModel } from '../../../shared/request-observation';
 import { forwardNativeControlPlane, isNativeControlPlaneRequest } from './native-control-plane';
-import { AccountLeaseService } from './account-lease.service';
+import { AccountLeaseService, type AttemptLease } from './account-lease.service';
+import { CloudAccountRepo } from '../../cloud-account/persistence/cloudHandler';
 import { CloudAccount } from '../../cloud-account/types';
 import { RateLimitReason } from './rate-limit-tracker';
 import { parseTargetAuthority } from './cert/ca-manager';
 import { type MigrationCapability, isVerifiedSessionKey, isHintSessionKey } from './account-lease-selection-policy';
 import { AnonymousTransportReceiptOwner } from './anonymous-transport-receipt';
 import { authorizesMigration, createMigrationAuthorization, safeAffinityCommitRejectionReason, type MigrationAuthorization, type MigrationAuthorizationReason } from './cache-affinity-coordinator';
-import { extractModelName, extractSessionKey, isReplaySafeOperation, composeAttemptRequest, preflightValidateJsonRequest } from './cloudcode-request-adapter';
+import { extractModelName, extractSessionKey, isReplaySafeOperation, composeAttemptRequest, preflightValidateJsonRequest, waitFailoverMigrationDelay } from './cloudcode-request-adapter';
 import { classifyUpstreamFailure, safeDecodeGrpcMessage, type FailureEvidence } from './upstream-failure';
 import { evaluateRetryDecision } from './upstream-retry-decision'; import { observeClientUserAgent } from './request-user-agent';
-import { logUpstreamFailure, sanitizeLogString } from './cloudcode-diagnostics';
+import { logUpstreamFailure, sanitizeLogString } from './cloudcode-diagnostics'; import { nativeMetadataAuditor } from './native-metadata-audit';
 import { formatPoolCapacityError, formatTerminalDownstreamError, resolveHasAlternativeAccounts } from './cloudcode-terminal-response';
-import { tryBufferAndProjectQuotaResponse } from './cloudcode-quota-projection';
 export { isVerifiedSessionKey, isHintSessionKey };
 export type ProtocolFailureCategory = 'inspection-limit' | 'unsupported-encoding' | 'malformed-upstream-message' | 'deadline-exceeded' | 'account-quota' | 'upstream-transient';
 export interface ProtocolFrameDecision {
@@ -111,10 +112,13 @@ export class CloudCodeFailoverGateway {
         }));
       return;
     }
-    const targetHost = parsedAuthority.hostname;
+    const targetHost = parsedAuthority.hostname; this.accountLeaseService?.observeNativeClientIdentity?.(req.headers.authorization);
     if (isNativeControlPlaneRequest(method, urlPath)) {
       receiptOwner.expectDownstreamCommit('validated_response');
-      await forwardNativeControlPlane(req, res, targetHost, urlPath);
+      const leases = this.accountLeaseService;
+      const getQuotaSnapshot = typeof leases?.getPoolQuotaProjectionSnapshot === 'function' ? () => leases.getPoolQuotaProjectionSnapshot() : undefined;
+      const onObserved = typeof leases?.observePassiveNativeQuota === 'function' ? leases.observePassiveNativeQuota.bind(leases) : undefined;
+      await forwardNativeControlPlane(req, res, targetHost, urlPath, getQuotaSnapshot, onObserved);
       return;
     }
     const requestAbortController = new AbortController(), LOGICAL_REQUEST_DEADLINE_MS = (getServerConfig()?.request_timeout ?? 120) * 1000, affinityOwnerTimeoutMs = LOGICAL_REQUEST_DEADLINE_MS + 5000;
@@ -224,7 +228,7 @@ export class CloudCodeFailoverGateway {
       }
       return;
     }
-    const parsedBody = preflight.parsedBody || null;
+    const parsedBody = preflight.parsedBody || null; if (parsedBody?.project) this.accountLeaseService?.observeNativeClientIdentity?.(req.headers.authorization, parsedBody.project);
     const requestedModel = extractModelName(urlPath, parsedBody);
     const sentModel = observedModelIdentifier(requestedModel);
     observeNativeModel(req, sentModel);
@@ -238,11 +242,20 @@ export class CloudCodeFailoverGateway {
       headers: http.IncomingHttpHeaders;
       bufferedBody?: Buffer;
     } | null = null;
-    const sessionKey = observeSessionKey(this.extractSessionKey(req, parsedBody));
+    const sessionKey = observeSessionKey(extractSessionKey(req, parsedBody));
+    const strict = getServerConfig()?.native_session_pinning === true;
+    if (strict && (!isVerifiedSessionKey(sessionKey) || sessionKey === 'session:')) {
+      writeDownstream('bad_gateway', 400, { 'content-type': 'application/json' },
+        JSON.stringify({ error: { code: 400, message: 'Native session pinning requires an explicit session ID' } }));
+      return;
+    }
+    const requiredAccountId = strict && sessionKey
+      ? CloudAccountRepo.nativeSessionAccount(sessionKey) ?? this.accountLeaseService?.getSessionBinding?.(sessionKey)?.accountId
+      : undefined;
     const requestId = crypto.randomUUID(); const attemptedAccountIds = new Set<string>();
     const anyLeaseService = this.accountLeaseService as any;
     const totalPoolAccounts = typeof anyLeaseService?.getAccountCount === 'function' ? anyLeaseService.getAccountCount() : (typeof anyLeaseService?.getUsableAccountCount === 'function' ? anyLeaseService.getUsableAccountCount() : (anyLeaseService?.getQuotaDiagnostics?.()?.accounts?.length ?? 5));
-    const poolCapacity = Math.max(totalPoolAccounts || 0, 5); const maxAttempts = poolCapacity * 2 + 2; let transientRetriesUsed = 0;
+    const maxAttempts = strict ? 1 : Math.max(totalPoolAccounts || 0, 5) * 2 + 2; let transientRetriesUsed = 0;
     let migrationAuthorization: MigrationAuthorization | undefined;
     const issueMigrationAuthorization = (reason: MigrationAuthorizationReason, expectedGen?: number, expectedInc?: number): void => {
       const binding = this.accountLeaseService?.getSessionBinding?.(sessionKey);
@@ -252,16 +265,8 @@ export class CloudCodeFailoverGateway {
       }
       migrationAuthorization = createMigrationAuthorization(reason, sessionKey, binding, requestId) ?? undefined;
     };
-    migrationAuthorization = this.accountLeaseService?.authorizeBoundSessionMigration?.(sessionKey, requestedModel, requestId, true);
-    let activeLease: {
-      account: CloudAccount;
-      sessionKey?: string;
-      generation: number;
-      tableIncarnation?: number;
-      releaseReservation: () => void;
-      completeAffinityPlacement?: (outcome: 'aborted' | 'committed') => void;
-      affinityAbortSignal?: AbortSignal;
-    } | null = null;
+    if (!strict) migrationAuthorization = this.accountLeaseService?.authorizeBoundSessionMigration?.(sessionKey, requestedModel, requestId, true);
+    let activeLease: Pick<AttemptLease, 'account' | 'sessionKey' | 'generation' | 'releaseReservation' | 'completeAffinityPlacement' | 'affinityAbortSignal'> & { tableIncarnation?: number } | null = null;
     let migrationCapability: MigrationCapability | null = null;
     let attemptGeneration = 1;
     let attemptTableIncarnation: number | undefined;
@@ -307,7 +312,7 @@ export class CloudCodeFailoverGateway {
           if (typeof this.accountLeaseService.acquireAttemptLease === 'function') {
             activeLease = await this.accountLeaseService.acquireAttemptLease({
               model: requestedModel, excludeAccountIds: Array.from(attemptedAccountIds), sessionKey, allowUnadvertisedModelFallback: true,
-              deferSessionBinding: true, migrationAuthorization, signal: requestAbortController.signal, requestId, affinityOwnerTimeoutMs,
+              requiredAccountId, deferSessionBinding: true, migrationAuthorization, signal: requestAbortController.signal, requestId, affinityOwnerTimeoutMs,
             });
             if (!activeLease && migrationAuthorization) {
               migrationAuthorization = undefined;
@@ -316,7 +321,7 @@ export class CloudCodeFailoverGateway {
                 deferSessionBinding: true, migrationAuthorization: undefined, signal: requestAbortController.signal, requestId, affinityOwnerTimeoutMs,
               });
             }
-            if (!activeLease && sessionKey) {
+            if (!activeLease && sessionKey && !strict) {
               activeLease = await this.accountLeaseService.acquireAttemptLease({
                 model: requestedModel, excludeAccountIds: Array.from(attemptedAccountIds), allowUnadvertisedModelFallback: true,
                 signal: requestAbortController.signal, requestId,
@@ -324,6 +329,7 @@ export class CloudCodeFailoverGateway {
             }
           } else {
             const acc = await this.accountLeaseService.getNextToken({
+              requiredAccountId,
               model: requestedModel, excludeAccountIds: Array.from(attemptedAccountIds), sessionKey, deferSessionBinding: true, allowUnadvertisedModelFallback: true,
             });
             if (acc) {
@@ -348,6 +354,13 @@ export class CloudCodeFailoverGateway {
       try {
         currentAttemptAccount = activeLease?.account ?? null; activeReleaseReservation = activeLease?.releaseReservation;
         activeCompleteAffinityPlacement = activeLease?.completeAffinityPlacement;
+        if (strict && (!currentAttemptAccount || (requiredAccountId && currentAttemptAccount.id !== requiredAccountId) ||
+          !CloudAccountRepo.claimNativeSession(sessionKey!, currentAttemptAccount))) {
+          releaseActiveLease();
+          writeDownstream('unavailable', 503, { 'content-type': 'application/json' },
+            JSON.stringify({ error: { code: 503, message: 'Pinned native session account is unavailable' } }));
+          return;
+        }
         if (activeLease?.affinityAbortSignal?.aborted) { abortExpiredAffinityOwner(); return; }
         if (!leaseRetainedForSameAccount) {
           activeLease?.affinityAbortSignal?.addEventListener('abort', abortExpiredAffinityOwner, { once: true });
@@ -401,8 +414,8 @@ export class CloudCodeFailoverGateway {
         const attemptStartedAt = performance.now();
         const { urlPath: attemptUrlPath, headers: upstreamHeaders, payloadToSend } = composeAttemptRequest({
           rawBody, reqHeaders: req.headers, targetHost, method, urlPath,
-          accessToken: account?.token?.access_token,
-        });
+          accessToken: account?.token?.access_token, alignProjectContext: getServerConfig()?.native_align_project_context === true, accountProjectId: account?.token?.project_id,
+        }); nativeMetadataAuditor.observe({ urlPath: attemptUrlPath, isControlPlane: false, incomingHeaders: req.headers, outgoingHeaders: upstreamHeaders, incomingBody: parsedBody, outgoingBodyBuffer: payloadToSend, accountId: account?.id, accountProjectId: account?.token?.project_id, nativeClientAccountId: this.accountLeaseService?.getNativeClientIdentity?.()?.accountId, nativeClientEmail: this.accountLeaseService?.getNativeClientIdentity?.()?.email, transportKey: account?.id ? `account:${account.id}` : 'client:passthrough', hasDedicatedProxy: Boolean(account?.token?.upstream_proxy_url || account?.proxy_url), alignProjectContext: getServerConfig()?.native_align_project_context === true });
         logger.debug(
           `[CloudCodeGateway] Attempt ${attempt} model=${sanitizeLogString(effectiveModel) || 'default'} operation=upstream_attempt`,
         );
@@ -410,7 +423,10 @@ export class CloudCodeFailoverGateway {
         const handleFailureOutcome = async (
           failureEvidence: FailureEvidence, status: number, responseHeaders: http.IncomingHttpHeaders, responseBody?: Buffer,
         ): Promise<'continue' | 'terminal'> => {
-          if (account) observeAccountOutcome(account.id, sentModel, 'failure', undefined, status);
+          if (account) {
+            observeAccountOutcome(account.id, sentModel, 'failure', undefined, status);
+            recordPassiveAccessCheckFailure(account.id, effectiveModel || sentModel, failureEvidence);
+          }
           const hasAlternatives = resolveHasAlternativeAccounts(this.accountLeaseService, account, attemptedAccountIds, attempt, maxAttempts);
           const decision = evaluateRetryDecision({
             evidence: failureEvidence, attempt, maxAttempts, downstreamCommitted: responseCommitted,
@@ -478,7 +494,7 @@ export class CloudCodeFailoverGateway {
             }
             releaseActiveLease();
             issueMigrationAuthorization(decision.action.reason, attemptGeneration, attemptTableIncarnation);
-            return 'continue';
+            await waitFailoverMigrationDelay(deadlineAt - Date.now(), requestAbortController.signal); return 'continue';
           }
 
           // Terminal failure
@@ -499,6 +515,7 @@ export class CloudCodeFailoverGateway {
         const upstreamResult = await this.executeUpstreamCall(
           method, attemptUrlPath, upstreamHeaders, payloadToSend, targetHost,
           (upReq) => { currentUpstreamReq = upReq; }, deadlineAt, hasAlternatives,
+          account?.id ? `account:${account.id}` : 'client:passthrough', account?.token?.upstream_proxy_url || account?.proxy_url,
         );
         const { statusCode, headers, bodyStream, bufferedBody } = upstreamResult;
         currentUpstreamRes = bodyStream;
@@ -766,7 +783,7 @@ export class CloudCodeFailoverGateway {
           bodyStream.destroy();
           return deadlineWriteFailure ? Promise.reject(deadlineWriteFailure) : undefined;
         }
-        let firstChunk = firstChunkResult.buffer;
+        const firstChunk = firstChunkResult.buffer;
         const frameDecision = firstChunkResult.decision;
         switch (frameDecision.state) {
           case 'VALIDATED_ERROR': {
@@ -819,7 +836,10 @@ export class CloudCodeFailoverGateway {
             return;
           }
           case 'VALIDATED_RESPONSE': {
-            if (account) observeAccountOutcome(account.id, sentModel, 'success', performance.now() - attemptStartedAt);
+            if (account) {
+              observeAccountOutcome(account.id, sentModel, 'success', performance.now() - attemptStartedAt);
+              recordPassiveAccessCheckSuccess(account.id, sentModel, attemptUrlPath);
+            }
             if (sessionKey && account) {
               if (isHintSessionKey(sessionKey)) {
                 if (typeof this.accountLeaseService?.recordCacheHint === 'function') {
@@ -874,13 +894,7 @@ export class CloudCodeFailoverGateway {
               }
             }
             activeCompleteAffinityPlacement?.('committed'); activeCompleteAffinityPlacement = undefined; activeAbortMigration = undefined;
-            const projected = await tryBufferAndProjectQuotaResponse({ urlPath: attemptUrlPath, statusCode, headers, firstChunk, bodyStream, req, res, isClientAborted: () => clientAborted, getSnapshot: typeof this.accountLeaseService?.getPoolQuotaProjectionSnapshot === 'function' ? () => this.accountLeaseService!.getPoolQuotaProjectionSnapshot() : undefined, currentAccountId: account?.id });
-            if (projected.handled) {
-              if (projected.aborted) { releaseActiveLease(); return deadlineWriteFailure ? Promise.reject(deadlineWriteFailure) : undefined; }
-              upstreamResponseSelected = true; receiptOwner.expectDownstreamCommit('validated_response'); activeStopCandidateRenewal?.(); clearLogicalDeadline();
-              writeDownstream('validated_response', statusCode, projected.headers, projected.body); releaseActiveLease(); return;
-            }
-            firstChunk = projected.initialChunk; upstreamResponseSelected = true; receiptOwner.expectDownstreamCommit('validated_response'); activeStopCandidateRenewal?.(); writeDownstreamHeaders('validated_response', statusCode, headers); clearLogicalDeadline(); break;
+            upstreamResponseSelected = true; receiptOwner.expectDownstreamCommit('validated_response'); activeStopCandidateRenewal?.(); writeDownstreamHeaders('validated_response', statusCode, headers); clearLogicalDeadline(); break;
           }
         }
         const { responseUsage, onStreamEnd } = createNativeRelayEnd(res, bodyStream, headers, endDownstream, rejectAndTerminateDownstream, clearLogicalDeadline);
@@ -975,27 +989,13 @@ export class CloudCodeFailoverGateway {
         if (err instanceof GatewayReceiptTransferError) throw err;
         if (upstreamResponseSelected && !responseCommitted) throw new GatewayReceiptTransferError(receiptOwner, err);
         if (responseCommitted) { destroyActiveUpstream(); rejectAndTerminateDownstream(err); return; }
-        if (!currentUpstreamReq) {
-          logger.warn('[CloudCodeGateway] Preparation error before upstream dispatch: preparation_failed');
+        if (!currentUpstreamReq || !isReplaySafe) {
+          if (!currentUpstreamReq) logger.warn('[CloudCodeGateway] Preparation error before upstream dispatch: preparation_failed');
+          const message = currentUpstreamReq
+            ? 'Failover gateway network error on non-idempotent operation'
+            : 'Gateway preparation error: preparation_failed';
           writeDownstream('bad_gateway', 502, { 'content-type': 'application/json' },
-            JSON.stringify({
-              error: {
-                code: 502,
-                message: 'Gateway preparation error: preparation_failed',
-                status: 'INTERNAL',
-              },
-            }));
-          return;
-        }
-        if (!isReplaySafe) {
-          writeDownstream('bad_gateway', 502, { 'content-type': 'application/json' },
-            JSON.stringify({
-              error: {
-                code: 502,
-                message: 'Failover gateway network error on non-idempotent operation',
-                status: 'UNAVAILABLE',
-              },
-            }));
+            JSON.stringify({ error: { code: 502, message, status: currentUpstreamReq ? 'UNAVAILABLE' : 'INTERNAL' } }));
           return;
         }
         logger.warn(
@@ -1392,130 +1392,16 @@ export class CloudCodeFailoverGateway {
     onReqCreated?: (req: http.ClientRequest) => void,
     deadlineAt?: number,
     hasAlternativeAccounts: boolean = false,
+    transportKey?: string, upstreamProxy?: string,
   ): Promise<{
     statusCode: number;
     headers: http.IncomingHttpHeaders;
     bodyStream: http.IncomingMessage;
     bufferedBody?: Buffer;
   }> {
-    return new Promise((resolve, reject) => {
-      const now = Date.now();
-      const remainingDeadlineMs = deadlineAt ? deadlineAt - now : 60000;
-      if (remainingDeadlineMs <= 0) {
-        reject(new Error('Upstream attempt deadline exceeded before start'));
-        return;
-      }
-      // When alternative accounts are available in the pool, fail fast on hanging upstream (20s)
-      // to allow attempting other accounts before logical request deadline (120s) expires.
-      // If no alternatives, allow slightly longer (35s) but still bounded.
-      const defaultAttemptTimeoutMs = hasAlternativeAccounts ? 60000 : 90000;
-      const attemptTimeoutMs = Math.min(defaultAttemptTimeoutMs, remainingDeadlineMs);
-      const options: https.RequestOptions = {
-        hostname: upstreamHost,
-        port: 443,
-        path: url,
-        method,
-        headers,
-        timeout: 300000, // Inactivity timeout on socket
-      };
-      let settled = false, deadlineTimer: NodeJS.Timeout | null = null, upstreamResRef: http.IncomingMessage | null = null;
-      const cleanupCall = () => { if (deadlineTimer) { clearTimeout(deadlineTimer); deadlineTimer = null; } };
-      const upstreamReq = https.request(options, (upstreamRes) => {
-        upstreamResRef = upstreamRes;
-        const statusCode = upstreamRes.statusCode || 200;
-        // If error status, buffer entire error body before deciding (bounded to 1 MiB)
-        if (statusCode >= 400) {
-          const chunks: Buffer[] = [];
-          let totalBytes = 0;
-          let bodyTruncated = false;
-          const MAX_ERROR_BODY_BYTES = 1024 * 1024;
-          upstreamRes.on('data', (c) => {
-            const buf = Buffer.isBuffer(c) ? c : Buffer.from(c);
-            totalBytes += buf.length;
-            if (totalBytes <= MAX_ERROR_BODY_BYTES) {
-              chunks.push(buf);
-            } else {
-              bodyTruncated = true;
-            }
-          });
-          upstreamRes.on('end', () => {
-            if (settled) return;
-            settled = true;
-            cleanupCall();
-            let finalBody = Buffer.concat(chunks);
-            const resHeaders = { ...upstreamRes.headers };
-            if (bodyTruncated) {
-              delete resHeaders['content-encoding'];
-              finalBody = encodeErrorBody({
-                code: statusCode,
-                message: 'Upstream error response exceeded 1 MiB budget and was truncated.',
-              });
-              resHeaders['content-type'] = 'application/json; charset=utf-8';
-              resHeaders['content-length'] = String(finalBody.length);
-            } else if (resHeaders['content-length'] !== undefined) {
-              resHeaders['content-length'] = String(finalBody.length);
-            }
-            resolve({
-              statusCode,
-              headers: resHeaders,
-              bodyStream: upstreamRes,
-              bufferedBody: finalBody,
-            });
-          });
-          upstreamRes.on('error', (err) => {
-            if (settled) return;
-            settled = true;
-            cleanupCall();
-            reject(err);
-          });
-        } else {
-          // Success status: stream directly
-          // Response headers arrived - clear attempt deadline timer so streaming is not aborted!
-          if (settled) return;
-          settled = true;
-          cleanupCall();
-          resolve({
-            statusCode,
-            headers: upstreamRes.headers,
-            bodyStream: upstreamRes,
-          });
-        }
-      });
-      onReqCreated?.(upstreamReq);
-      // Inactivity timeout
-      upstreamReq.on('timeout', () => {
-        upstreamReq.destroy(new Error('Upstream socket inactivity timeout after 300s'));
-      });
-      // Overall attempt absolute deadline timer
-      deadlineTimer = setTimeout(() => {
-        cleanupCall();
-        const timeoutErr = new Error(`Upstream attempt deadline exceeded after ${attemptTimeoutMs}ms`);
-        upstreamReq.destroy(timeoutErr);
-        if (upstreamResRef && !(upstreamResRef as any).destroyed) {
-          (upstreamResRef as any).destroy(timeoutErr);
-        }
-        if (!settled) {
-          settled = true;
-          reject(timeoutErr);
-        }
-      }, attemptTimeoutMs);
-      upstreamReq.on('error', (err) => {
-        if (settled) return;
-        settled = true;
-        cleanupCall();
-        reject(err);
-      });
-      if (payload.length > 0) {
-        upstreamReq.write(payload);
-      }
-      upstreamReq.end();
-    });
-  }
-  private extractSessionKey(
-    req: http.IncomingMessage | http2.Http2ServerRequest,
-    parsedBody: Record<string, unknown> | null,
-  ): string | undefined {
-    return extractSessionKey(req, parsedBody);
+    return dispatchUpstreamHttpsCall(
+      method, url, headers, payload, upstreamHost, onReqCreated, deadlineAt, hasAlternativeAccounts, transportKey, upstreamProxy,
+    );
   }
   public createRelayCompletionPromise(
     req: http.IncomingMessage | http2.Http2ServerRequest,

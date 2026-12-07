@@ -43,6 +43,20 @@ function response() {
 }
 
 describe('managed pool exhaustion at the native gateway boundary', () => {
+  it('restricts selection to the required account even when a different one is eligible', async () => {
+    const service = serviceWithAccounts();
+    const hydrate = vi.spyOn(service as any, 'finalizeSelectedToken').mockImplementation(async id => ({
+      id, token: { access_token: 'test' },
+    }));
+    const lease = await service.acquireAttemptLease({ model: physicalModel, requiredAccountId: 'second' });
+    expect(lease?.account.id).toBe('second');
+    lease?.releaseReservation();
+    const missing = await service.acquireAttemptLease({
+      model: physicalModel, requiredAccountId: 'second', excludeAccountIds: ['second'],
+    });
+    expect(missing).toBeNull();
+    expect(hydrate).toHaveBeenCalledTimes(1);
+  });
   afterEach(() => { proxyModelAvailabilityStore.clearAccount('first'); proxyModelAvailabilityStore.clearAccount('second'); vi.restoreAllMocks(); vi.useRealTimers(); });
 
   it('reports physical-model lockouts for public presets despite a positive quota catalog', () => {
@@ -59,6 +73,31 @@ describe('managed pool exhaustion at the native gateway boundary', () => {
     proxyModelAvailabilityStore.mark('first', physicalModel, 'quota_exhausted', now + 60_000);
     expect(service.getPoolCapacityFailure(publicModel, now)).toBeUndefined();
     expect(service.getPoolCapacityFailure('unrelated-model', now)).toBeUndefined();
+  });
+
+  it('uses the first known model reset instead of a credit-failure cooldown on a depleted account', () => {
+    vi.useFakeTimers(); vi.setSystemTime(now);
+    const service = serviceWithAccounts();
+    const { tokens, rateLimitTracker } = service as unknown as {
+      tokens: Map<string, AccountLeaseTokenData>; rateLimitTracker: RateLimitTracker;
+    };
+    const model = 'gemini-4-neon-high';
+    const weeklyReset = now + 5 * 86_400_000;
+    const fiveHourReset = now + 9_723_000;
+    for (const [id, reset] of [['first', weeklyReset], ['second', fiveHourReset]] as const) {
+      const token = tokens.get(id)!;
+      token.last_successful_quota_refresh_at = now;
+      token.model_quotas = { [model]: 0 };
+      token.quota = { models: { [model]: { percentage: 0, remaining_fraction: 0, resetTime: new Date(reset).toISOString() } } };
+    }
+    rateLimitTracker.setLockoutUntilIso('first', new Date(now + 1_846_000).toISOString(), RateLimitReason.QuotaExhausted, model);
+    rateLimitTracker.setLockoutUntilIso('second', new Date(fiveHourReset).toISOString(), RateLimitReason.QuotaExhausted, model);
+
+    expect(service.getPoolCapacityFailure(model, now)?.retryAt).toBe(new Date(fiveHourReset).toISOString());
+    const snapshot = service.getPoolQuotaProjectionSnapshot(now);
+    expect(snapshot.accounts.map((account) => account.models[model].resetTime)).toEqual([
+      new Date(weeklyReset).toISOString(), new Date(fiveHourReset).toISOString(),
+    ]);
   });
 
   it.each(['application/json', 'text/event-stream'])('returns 429, reason and exact retry deadline for %s without an upstream call', async (accept) => {

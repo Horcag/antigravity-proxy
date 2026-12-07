@@ -6,6 +6,16 @@ when an upstream account hits `429`, `RESOURCE_EXHAUSTED`, or quota-exhausted re
 This repo is intentionally independent of Antigravity, Electron, OpenClaw, WSL session state, and
 the original application database. Existing account exports are imported through stdin.
 
+> [!WARNING]
+> **Do not use this proxy as an API.** Using the HTTP compatibility API endpoints
+> (`/v1/*`, `/v1beta/*`, OpenAI/Anthropic/Gemini-compatible routes) from external tools, scripts, or
+> third-party clients can trigger **Google account bans / ToS suspensions**.
+>
+> Use `antigravity-proxy` strictly in **native Antigravity IDE / Language Server CONNECT-relay mode**.
+> For this reason, the HTTP compatibility API is **disabled by default** (`http_api_enabled: false`,
+> `AG_PROXY_HTTP_API_ENABLED=false`). Do not re-enable it unless you fully understand and accept the
+> ban risk.
+
 ## Status
 
 Current surface:
@@ -42,13 +52,30 @@ API-compatible HTTP handlers. TLS is terminated and re-established by the gatewa
 Native request bodies retain their original bytes, including compression, model,
 project, session metadata, signatures and unknown fields. Origin paths and queries
 are preserved. End-to-end header values, including `x-goog-session-id` and
-`x-goog-user-project`, survive retries. Changes are limited to credentials and the
+`x-goog-user-project`, survive retries. Local routing headers, console credentials and
+configured proxy keys are filtered before upstream transmission. Other changes are limited to credentials and the
 HTTP transport fields needed for forwarding, including authority/Host representation,
 Content-Length and hop-by-hop header removal.
 
 Account rotation does not change the requested model or repair the project context.
 If another credential is not entitled to that original context, the gateway returns
 the upstream failure instead of silently rewriting the request.
+
+For private IDE or CLI conversations, set `proxy.native_session_pinning` to `true`
+in the server configuration, or send `{"native_session_pinning":true}` to the
+authenticated `PATCH /admin/console/settings` endpoint. The default is `false`.
+This service-wide setting affects native pool-routed requests. Native login and
+other control-plane calls keep their original credentials. HTTP compatibility API
+routes have their own selection policy.
+
+With pinning enabled, a stable, explicit session ID is required. Before the
+first upstream send, the proxy records the account for that ID in its local
+accounts database. Later calls with the same ID must use that account and
+identity, including after a service restart. Missing IDs, unavailable accounts
+and conflicting concurrent selections fail locally. A failed upstream attempt
+ends the request and retains the pin. Use a new conversation ID to start a new
+binding. The guarantee starts when pinning is enabled and depends on retaining
+the account database and the same session ID.
 
 ## Antigravity IDE / Language Server (WSL mode)
 
@@ -78,6 +105,11 @@ via `NO_PROXY`. Native OAuth token exchange and Google sign-in also bypass the
 rotation proxy, and existing caller bypasses are preserved. The system service
 restarts after unexpected clean exits as well as failures; `systemctl stop` still
 stops it explicitly.
+
+For native clients connected through the proxy, model and usage responses use the
+same managed account pool as generation. The Gemini five-hour and weekly windows
+contribute together only when a routable account has remaining quota in both.
+Sign-in and credit settings remain scoped to the account selected in Antigravity.
 
 ## Build
 
@@ -231,7 +263,13 @@ plaintext JSON.
 
 ## API
 
-Proxy requests use `AG_PROXY_API_KEY`:
+> [!WARNING]
+> **HTTP compatibility API routes (`/v1/*`, `/v1beta/*`) are disabled by default** (`http_api_enabled: false`)
+> and **must not be used as a general API** — routing non-native API traffic through Antigravity OAuth
+> accounts can result in **account bans / ToS suspensions**. Only admin endpoints (`/admin/*`) and
+> native Antigravity CONNECT traffic are intended for normal operation.
+
+Proxy requests use `AG_PROXY_API_KEY` (only when `http_api_enabled` / `AG_PROXY_HTTP_API_ENABLED=true` is explicitly enabled at your own risk):
 
 ```bash
 curl http://127.0.0.1:8045/v1/models \

@@ -51,7 +51,8 @@ export interface DrainInterval {
 const RESET_JUMP_FRACTION = 0.02;
 const RESET_SHIFT_MS = 5 * 60_000;
 const ANCHOR_JITTER_MS = 60_000;
-export const QUOTA_FRESH_MS = 30 * 60_000;
+// Leave room for a missed jittered refresh cycle (11-16m + per-account stagger).
+export const QUOTA_FRESH_MS = 45 * 60_000;
 
 export function isCurrentQuota(snapshot: QuotaSnapshotRow, atMs: number): boolean {
   const resetMs = Date.parse(snapshot.reset_time ?? '');

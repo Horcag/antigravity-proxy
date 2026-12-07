@@ -1,4 +1,12 @@
-export type AccountLeaseSelectionMode = 'cache-first' | 'balance' | 'performance-first';
+import {
+  countActiveSessionBindingsByAccount,
+  listActiveSessionBindings,
+  repinAllSessionBindings,
+  repinSingleSessionBinding,
+  type ActiveSessionSnapshot,
+} from './account-lease-session-admin';
+export type { ActiveSessionSnapshot };
+export type AccountLeaseSelectionMode = 'cache-first' | 'balance' | 'performance-first' | 'earliest-reset';
 export type AccountLeaseSelectionEntry<T> = [string, T];
 
 export interface AccountLeaseRateLimitReader {
@@ -67,6 +75,7 @@ export interface AccountLeaseSelectionRequest<T> {
   model?: string;
   getEffectiveModelForAccount?: (accountId: string) => string | undefined;
   getPerformanceScore?: (accountId: string, effectiveModel: string | undefined) => number;
+  pickEarliestResetCandidate?: (candidates: Array<AccountLeaseSelectionEntry<T>>, getActiveSessions: (accountId: string) => number) => AccountLeaseSelectionEntry<T> | null;
   getInFlightCount?: (accountId: string) => number;
   now: number;
   accountCooldowns: Map<string, number>;
@@ -96,23 +105,14 @@ export class AccountLeaseSelectionPolicy {
   private shadowComparisonCount = 0;
   private shadowMismatchCount = 0;
 
-  getShadowComparisonCount(): number {
-    return this.shadowComparisonCount;
-  }
-
-  isNoGoBlocked(): boolean {
-    return this.noGoBlocked;
-  }
-
-  getTableIncarnation(): number {
-    return this.tableIncarnation;
-  }
-
-  clearSessions(): void {
-    this.tableIncarnation++;
-    this.sessionBindings.clear();
-    this.cacheHintBindings.clear();
-  }
+  getShadowComparisonCount(): number { return this.shadowComparisonCount; }
+  isNoGoBlocked(): boolean { return this.noGoBlocked; }
+  getTableIncarnation(): number { return this.tableIncarnation; }
+  clearSessions(): void { this.tableIncarnation++; this.sessionBindings.clear(); this.cacheHintBindings.clear(); }
+  listActiveSessions(now = Date.now()): ActiveSessionSnapshot[] { return listActiveSessionBindings(this.sessionBindings, now); }
+  getActiveSessionCountsByAccount(now = Date.now()): Map<string, number> { return countActiveSessionBindingsByAccount(this.sessionBindings, now); }
+  repinAllSessions(targetAccountId: string, expiresAt: number, now = Date.now()): number { this.tableIncarnation++; return repinAllSessionBindings(this.sessionBindings, this.cacheHintBindings, targetAccountId, this.tableIncarnation, expiresAt, now); }
+  repinSession(sessionKey: string, targetAccountId: string, expiresAt: number, now = Date.now()): boolean { this.tableIncarnation++; return repinSingleSessionBinding(this.sessionBindings, this.cacheHintBindings, sessionKey, targetAccountId, this.tableIncarnation, expiresAt, now); }
 
   recordCacheHint(hintKey: string, accountId: string, ttlMs = 3600000): void {
     const now = Date.now();
@@ -487,9 +487,6 @@ export class AccountLeaseSelectionPolicy {
     request: AccountLeaseSelectionRequest<T>,
     now: number,
   ): Array<AccountLeaseSelectionEntry<T>> {
-
-
-
     const maxConcurrency = request.config.maxConcurrencyPerAccount ?? 8;
     return this.collectRateLimitEligibleTokens(allTokens, request).filter(([accountId]) => {
       const cooldownUntil = request.accountCooldowns.get(accountId);
@@ -769,20 +766,13 @@ export class AccountLeaseSelectionPolicy {
     request: AccountLeaseSelectionRequest<T>,
   ): Promise<AccountLeaseSelectionEntry<T> | null> {
     const availableTokens = this.collectEligibleTokens(request.allTokens, request, request.now);
-    const stickyToken = this.findStickySessionToken(
-      availableTokens,
-      request.sessionKey,
-      request.now,
-    );
-    if (stickyToken) {
-      return stickyToken;
-    }
-
+    const stickyToken = this.findStickySessionToken(availableTokens, request.sessionKey, request.now);
+    if (stickyToken) return stickyToken;
     const preferred = this.findPreferredToken(availableTokens, request.config.preferredAccountId);
-    if (preferred) {
-      return preferred;
+    if (preferred) return preferred;
+    if (request.config.schedulingMode === 'earliest-reset' && request.pickEarliestResetCandidate) {
+      return request.pickEarliestResetCandidate(availableTokens, (id) => this.getActiveSessionCount(id, request.now));
     }
-
     if (request.config.schedulingMode === 'performance-first') {
       return this.pickHighestPerformanceEntry(availableTokens, request);
     }
@@ -909,6 +899,12 @@ export class AccountLeaseSelectionPolicy {
       return preferred[0];
     }
 
+    if (request.config.schedulingMode === 'earliest-reset' && request.pickEarliestResetCandidate) {
+      return request.pickEarliestResetCandidate(
+        availableTokens,
+        (id) => this.getActiveSessionCount(id, request.now),
+      )?.[0] ?? null;
+    }
     if (request.config.schedulingMode === 'performance-first') {
       return this.pickHighestPerformanceEntry(availableTokens, request)?.[0] ?? null;
     }

@@ -172,9 +172,14 @@ function SettingsForm({
             value={draft.scheduling_mode}
             onChange={(e) => setDraft({ ...draft, scheduling_mode: e.target.value })}
           >
-            {['cache-first', 'balance', 'performance-first'].map((mode) => (
+            {[
+              ['earliest-reset', 'earliest-reset — сначала ближайший сброс квоты (EDF)'],
+              ['cache-first', 'cache-first — минимум нагрузки и максимум квоты'],
+              ['balance', 'balance — равномерный round-robin'],
+              ['performance-first', 'performance-first — максимум скорости и остатка квоты'],
+            ].map(([mode, label]) => (
               <option key={mode} value={mode}>
-                {mode}
+                {label}
               </option>
             ))}
           </select>
@@ -195,6 +200,28 @@ function SettingsForm({
             value={display(draft[key])}
             onChange={(e) => setDraft({ ...draft, [key]: Number(e.target.value) })}
           />
+        ))}
+        {(
+          [
+            [
+              'native_session_pinning',
+              'Жёсткая привязка нативной сессии к одному аккаунту (без переброса при 429)',
+            ],
+            [
+              'native_align_project_context',
+              'Согласовывать project и x-goog-user-project с выбранным аккаунтом',
+            ],
+            ['http_api_enabled', 'Включить HTTP API совместимости (/v1/*, /v1beta/*)'],
+          ] as const
+        ).map(([key, label]) => (
+          <label key={key} className="agp-check">
+            <input
+              type="checkbox"
+              checked={Boolean(draft[key])}
+              onChange={(e) => setDraft({ ...draft, [key]: e.target.checked })}
+            />
+            {label}
+          </label>
         ))}
         <JsonEditor label="Общие сопоставления моделей" value={custom} onChange={setCustom} />
         <JsonEditor label="Сопоставления Anthropic" value={anthropic} onChange={setAnthropic} />
